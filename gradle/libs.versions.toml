@@ -1,10 +1,10 @@
 [versions]
 kotlin = "2.4.21"
 coroutines = "1.11.0"
-serialization = "1.11.0"
+serialization = "1.13.0"
 datetime = "0.8.0"
 collectionsImmutable = "0.5.2"
-androidKmp = "9.4.1"
+androidKmp = "9.5.3"
 detekt = "2.0.0-alpha.6"
 ktlint = "14.2.0"
 ktlintEngine = "1.8.0"
@@ -13,6 +13,7 @@ serde = "0.1.12"
 serdeTest = "0.1.1"
 
 androidxTestRunner = "1.7.0"
+rustLang = "0.3.2"
 
 [plugins]
 android-kotlin-multiplatform-library = { id = "com.android.kotlin.multiplatform.library", version.ref = "androidKmp" }
@@ -35,8 +36,13 @@ serde-kotlin = { module = "io.github.kotlinmania:serde-kotlin", version.ref = "s
 serde-test-kotlin = { module = "io.github.kotlinmania:serde-test-kotlin", version.ref = "serdeTest" }
 
 androidx-test-runner = { module = "androidx.test:runner", version.ref = "androidxTestRunner" }
+rust-lang-kotlin = { module = "io.github.kotlinmania:rust-lang-kotlin", version.ref = "rustLang" }
 
 [bundles]
 csv-commonMain = [
   "serde-kotlin",
+  "rust-lang-kotlin",
+]
+rust-lang-commonMain = [
+  "rust-lang-kotlin",
 ]

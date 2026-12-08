@@ -2,7 +2,9 @@
 package io.github.kotlinmania.csv.debug
 
 import io.github.kotlinmania.rustlang.core.convert.num.from
+import io.github.kotlinmania.rustlang.core.fmt.Error
 import io.github.kotlinmania.rustlang.core.result.Result
+import io.github.kotlinmania.rustlang.core.str.fromUtf8
 
 /**
  * A type that provides a human readable debug impl for arbitrary bytes.
@@ -21,7 +23,7 @@ public open class Bytes(
             value = v
         }
 
-    public open fun fmt(f: StringBuilder) {
+    public open fun fmt(f: StringBuilder): Result<Unit, Error> {
         f.append("\"")
         // This is a sad re-implementation of a similar impl found in bstr.
         var bytes = this.value
@@ -30,10 +32,10 @@ public open class Bytes(
             if (matchVal == null) break
             val result = matchVal
             val ch1 =
-                when (result) { is Result.Ok<*, *> -> {
+                when (result) { is Result.Ok -> {
                     val ch = result.okValue()
                     ch
-                }; is Result.Err<*, *> -> {
+                }; is Result.Err -> {
                     val byte = result.errValue()
                     f.append("\\x$byte")
                     bytes = ((bytes).subList(1, (bytes).size))
@@ -52,6 +54,7 @@ public open class Bytes(
             }
         }
         f.append("\"")
+        return Result.Ok<Unit, Error>(Unit)
     }
 
     public companion object
@@ -83,28 +86,25 @@ public fun utf8Decode(bytes: List<UByte>): Result<Char, UByte>? {
     if (bytes.isEmpty()) {
         return null
     }
-    val len2 =
+    val len1 =
         run {
             val matchVal = len(bytes[0])
             when {
                 matchVal == null -> { return Result.Err(bytes[0]) }
-                matchVal != null && matchVal > bytes.size -> {
-                    val len = matchVal
-                    return Result.Err(bytes[0])
-                }
-                matchVal != null && matchVal == 1 -> { return Result.Ok(Char.from(bytes[0])) }
+                matchVal != null && matchVal > bytes.size -> { return Result.Err(bytes[0]) }
+                matchVal != null && matchVal == 1 -> { return Result.Ok(bytes[0].toInt().toChar()) }
                 else -> {
-                    val len1 = matchVal
-                    len1
+                    val len = matchVal
+                    len
                 }
             }
         }
     return run {
-        val matchVal1 = String.fromUtf8(((bytes).subList(0, len2)))
-        when (matchVal1) { is Result.Ok<*, *> -> {
+        val matchVal1 = fromUtf8(((bytes).subList(0, len1)))
+        when (matchVal1) { is Result.Ok -> {
             val s = matchVal1.okValue()
             Result.Ok(s.chars().next()!!)
-        }; is Result.Err<*, *> -> {
+        }; is Result.Err -> {
             Result.Err(bytes[0])
         } }
     }

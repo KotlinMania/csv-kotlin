@@ -3,13 +3,18 @@ package io.github.kotlinmania.csv.deserializer
 
 import io.github.kotlinmania.csv.byterecord.ByteRecord
 import io.github.kotlinmania.csv.byterecord.ByteRecordIter
-import io.github.kotlinmania.csv.deserializer.DeserializeErrorKind.*
 import io.github.kotlinmania.csv.error.Error
 import io.github.kotlinmania.csv.error.ErrorKind
+import io.github.kotlinmania.csv.error.Utf8Error
 import io.github.kotlinmania.csv.stringrecord.StringRecord
 import io.github.kotlinmania.csv.stringrecord.StringRecordIter
+import io.github.kotlinmania.rustlang.alloc.io.error.new
+import io.github.kotlinmania.rustlang.alloc.string.RustAllocString
+import io.github.kotlinmania.rustlang.alloc.vec.Vec
 import io.github.kotlinmania.rustlang.core.I128
 import io.github.kotlinmania.rustlang.core.U128
+import io.github.kotlinmania.rustlang.core.fmt.fmt
+import io.github.kotlinmania.rustlang.core.num.ParseFloatError
 import io.github.kotlinmania.rustlang.core.num.error.ParseIntError
 import io.github.kotlinmania.rustlang.core.num.rustFromStrRadixByte
 import io.github.kotlinmania.rustlang.core.num.rustFromStrRadixI128
@@ -23,9 +28,21 @@ import io.github.kotlinmania.rustlang.core.num.rustFromStrRadixULong
 import io.github.kotlinmania.rustlang.core.num.rustFromStrRadixUShort
 import io.github.kotlinmania.rustlang.core.num.saturatingSub
 import io.github.kotlinmania.rustlang.core.result.Result
+import io.github.kotlinmania.rustlang.core.str.fromUtf8
+import io.github.kotlinmania.rustlang.core.str.rustChars
+import io.github.kotlinmania.serdecore.de.Deserialize
+import io.github.kotlinmania.serdecore.de.DeserializeSeed
+import io.github.kotlinmania.serdecore.de.Deserializer
+import io.github.kotlinmania.serdecore.de.EnumAccess
+import io.github.kotlinmania.serdecore.de.IntoDeserializer
+import io.github.kotlinmania.serdecore.de.MapAccess
+import io.github.kotlinmania.serdecore.de.SeqAccess
+import io.github.kotlinmania.serdecore.de.Unexpected
+import io.github.kotlinmania.serdecore.de.VariantAccess
+import io.github.kotlinmania.serdecore.de.Visitor
+import io.github.kotlinmania.serdecore.de.value.BorrowedBytesDeserializer
 import io.github.kotlinmania.rustlang.core.error.Error as StdError
-
-public typealias Variant = Any
+import io.github.kotlinmania.serdecore.de.Error as SerdeError
 
 public fun <D : Deserialize> deserializeStringRecord(record: StringRecord, headers: StringRecord?, deserializeDFn: (DeRecordWrap) -> Any?): Result<D, Error> {
     val deser = DeRecordWrap(DeStringRecord(it = record.iter().peekable(), headers = headers?.let({ r -> r.iter() }), field = 0uL))
@@ -142,7 +159,7 @@ public open class DeStringRecord internal constructor(
     public override fun nextHeader(): Result<String?, DeserializeError> = Result.Ok<String?, DeserializeError>(this.headers?.let({ it -> it.next() }))
 
     public override fun nextHeaderBytes(): Result<List<UByte>?, DeserializeError> {
-        return Result.Ok<List<UByte>?, DeserializeError>((when (val tryResult = this.nextHeader()) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<List<UByte>?, DeserializeError>(tryResult.errValue()) })?.let({ s -> s.encodeToByteArray().map { it.toUByte() } }))
+        return Result.Ok<List<UByte>?, DeserializeError>((when (val tryResult = this.nextHeader()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<List<UByte>?, DeserializeError>(tryResult.errValue()) })?.let({ s -> s.encodeToByteArray().map { it.toUByte() } }))
     }
 
     public override fun nextField(): Result<String, DeserializeError> =
@@ -157,12 +174,12 @@ public open class DeStringRecord internal constructor(
 
     public override fun nextFieldBytes(): Result<List<UByte>, DeserializeError> = this.nextField().map({ s -> s.encodeToByteArray().map { it.toUByte() } })
 
-    public override fun peekField(): List<UByte>? = this.it.peek().map({ s -> s.encodeToByteArray().map { it.toUByte() } })
+    public override fun peekField(): List<UByte>? = this.it.peek()?.let({ s -> s.asBytes() })
 
     public override fun error(kind: DeserializeErrorKind): DeserializeError = DeserializeError(field = this.field.saturatingSub(1uL), kind = kind)
 
     public override fun <V : Visitor> inferDeserialize(visitor: V): Result<Value, DeserializeError> {
-        val x = when (val tryResult = this.nextField()) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) }
+        val x = when (val tryResult = this.nextField()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) }
         return if (x == "true") {
             visitor.visitBool(true)
         } else if (x == "false") {
@@ -237,19 +254,17 @@ public open class DeByteRecord internal constructor(
         return run {
             val matchVal = this.nextHeaderBytes()
             when {
-                matchVal is Result.Ok<*, *> && matchVal.okValue() != null -> {
-                    val okValueVal = matchVal.okValue()
+                matchVal is Result.Ok && matchVal.okValue() != null -> {
+                    val okValueVal = matchVal.okValue()!!
                     val field = okValueVal
-                    Result.Ok<String?, DeserializeError>(when (val tryResult = String.fromUtf8(field).mapErr({ err -> this.error(Dek.InvalidUtf8(err)) })) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<String?, DeserializeError>(tryResult.errValue()) })
+                    Result.Ok<String?, DeserializeError>(when (val tryResult = fromUtf8(field).mapErr({ err -> this.error(Dek.InvalidUtf8(err)) })) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<String?, DeserializeError>(tryResult.errValue()) })
                 }
-                matchVal is Result.Ok<*, *> && matchVal.okValue() == null -> {
-                    val None = matchVal.okValue()
-                    Result.Ok<String?, DeserializeError>(null)
-                }
-                else -> {
+                matchVal is Result.Ok && matchVal.okValue() == null -> Result.Ok<String?, DeserializeError>(null)
+                matchVal is Result.Err -> {
                     val err = matchVal.errValue()
                     Result.Err<String?, DeserializeError>(err)
                 }
+                else -> error("unreachable")
             }
         }
     }
@@ -258,7 +273,7 @@ public open class DeByteRecord internal constructor(
 
     public override fun nextField(): Result<String, DeserializeError> =
         this.nextFieldBytes().andThen({ field ->
-            String.fromUtf8(field).mapErr({ err -> this.error(Dek.InvalidUtf8(err)) })
+            fromUtf8(field).mapErr({ err -> this.error(Dek.InvalidUtf8(err)) })
         })
 
     public override fun nextFieldBytes(): Result<List<UByte>, DeserializeError> =
@@ -271,15 +286,15 @@ public open class DeByteRecord internal constructor(
             }
         }
 
-    public override fun peekField(): List<UByte>? = this.it.peek().copied()
+    public override fun peekField(): List<UByte>? = this.it.peek()
 
     public override fun error(kind: DeserializeErrorKind): DeserializeError = DeserializeError(field = this.field.saturatingSub(1uL), kind = kind)
 
     public override fun <V : Visitor> inferDeserialize(visitor: V): Result<Value, DeserializeError> {
-        val x = when (val tryResult = this.nextFieldBytes()) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) }
-        return if (x == "true".encodeToByteArray()) {
+        val x = when (val tryResult = this.nextFieldBytes()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) }
+        return if (x.contentEquals("true".encodeToByteArray())) {
             visitor.visitBool(true)
-        } else if (x == "false".encodeToByteArray()) {
+        } else if (x.contentEquals("false".encodeToByteArray())) {
             visitor.visitBool(false)
         } else when (val matchVal5 = tryPositiveInteger64Bytes(x)) {
             null -> {
@@ -291,8 +306,8 @@ public open class DeByteRecord internal constructor(
                                     null -> {
                                         when (val matchVal1 = tryFloatBytes(x)) {
                                             null -> {
-                                                when (val matchVal = String.fromUtf8(x)) {
-                                                    is Result.Ok<*, *> -> {
+                                                when (val matchVal = fromUtf8(x)) {
+                                                    is Result.Ok -> {
                                                         val s = matchVal.okValue()
                                                         visitor.visitStr(s)
                                                     }
@@ -348,11 +363,11 @@ public open class DeByteRecord internal constructor(
 public fun <T : DeRecord, V : Visitor> DeRecordWrap<T>.deserializeAny(visitor: V): Result<Value, DeserializeError> = this.inferDeserialize(visitor)
 
 public fun <T : DeRecord, V : Visitor> DeRecordWrap<T>.deserializeBool(visitor: V): Result<Value, DeserializeError> {
-    return visitor.visitBool(when (val tryResult = when (val tryResult = this.nextField()) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) }.parse().mapErr({ err -> this.error(Dek.ParseBool(err)) })) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) })
+    return visitor.visitBool(when (val tryResult = when (val tryResult = this.nextField()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) }.parse().mapErr({ err -> this.error(Dek.ParseBool(err)) })) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) })
 }
 
 public fun <T : DeRecord, V : Visitor> DeRecordWrap<T>.deserializeU8(visitor: V): Result<Value, DeserializeError> {
-    val field = when (val tryResult = this.nextField()) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) }
+    val field = when (val tryResult = this.nextField()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) }
     val num =
         when (val matchVal = field.takeIf { it.startsWith("0x") }?.removePrefix("0x")) {
             null -> {
@@ -363,11 +378,11 @@ public fun <T : DeRecord, V : Visitor> DeRecordWrap<T>.deserializeU8(visitor: V)
                 rustFromStrRadixUByte(digits, 16u)
             }
         }
-    return visitor.visitU8(when (val tryResult = num.mapErr({ err -> this.error(Dek.ParseInt(err)) })) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) })
+    return visitor.visitU8(when (val tryResult = num.mapErr({ err -> this.error(Dek.ParseInt(err)) })) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) })
 }
 
 public fun <T : DeRecord, V : Visitor> DeRecordWrap<T>.deserializeU16(visitor: V): Result<Value, DeserializeError> {
-    val field = when (val tryResult = this.nextField()) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) }
+    val field = when (val tryResult = this.nextField()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) }
     val num =
         when (val matchVal = field.takeIf { it.startsWith("0x") }?.removePrefix("0x")) {
             null -> {
@@ -378,11 +393,11 @@ public fun <T : DeRecord, V : Visitor> DeRecordWrap<T>.deserializeU16(visitor: V
                 rustFromStrRadixUShort(digits, 16u)
             }
         }
-    return visitor.visitU16(when (val tryResult = num.mapErr({ err -> this.error(Dek.ParseInt(err)) })) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) })
+    return visitor.visitU16(when (val tryResult = num.mapErr({ err -> this.error(Dek.ParseInt(err)) })) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) })
 }
 
 public fun <T : DeRecord, V : Visitor> DeRecordWrap<T>.deserializeU32(visitor: V): Result<Value, DeserializeError> {
-    val field = when (val tryResult = this.nextField()) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) }
+    val field = when (val tryResult = this.nextField()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) }
     val num =
         when (val matchVal = field.takeIf { it.startsWith("0x") }?.removePrefix("0x")) {
             null -> {
@@ -393,11 +408,11 @@ public fun <T : DeRecord, V : Visitor> DeRecordWrap<T>.deserializeU32(visitor: V
                 rustFromStrRadixUInt(digits, 16u)
             }
         }
-    return visitor.visitU32(when (val tryResult = num.mapErr({ err -> this.error(Dek.ParseInt(err)) })) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) })
+    return visitor.visitU32(when (val tryResult = num.mapErr({ err -> this.error(Dek.ParseInt(err)) })) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) })
 }
 
 public fun <T : DeRecord, V : Visitor> DeRecordWrap<T>.deserializeU64(visitor: V): Result<Value, DeserializeError> {
-    val field = when (val tryResult = this.nextField()) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) }
+    val field = when (val tryResult = this.nextField()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) }
     val num =
         when (val matchVal = field.takeIf { it.startsWith("0x") }?.removePrefix("0x")) {
             null -> {
@@ -408,11 +423,11 @@ public fun <T : DeRecord, V : Visitor> DeRecordWrap<T>.deserializeU64(visitor: V
                 rustFromStrRadixULong(digits, 16u)
             }
         }
-    return visitor.visitU64(when (val tryResult = num.mapErr({ err -> this.error(Dek.ParseInt(err)) })) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) })
+    return visitor.visitU64(when (val tryResult = num.mapErr({ err -> this.error(Dek.ParseInt(err)) })) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) })
 }
 
 public fun <T : DeRecord, V : Visitor> DeRecordWrap<T>.deserializeU128(visitor: V): Result<Value, DeserializeError> {
-    val field = when (val tryResult = this.nextField()) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) }
+    val field = when (val tryResult = this.nextField()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) }
     val num =
         when (val matchVal = field.takeIf { it.startsWith("0x") }?.removePrefix("0x")) {
             null -> {
@@ -423,11 +438,11 @@ public fun <T : DeRecord, V : Visitor> DeRecordWrap<T>.deserializeU128(visitor: 
                 rustFromStrRadixU128(digits, 16u)
             }
         }
-    return visitor.visitU128(when (val tryResult = num.mapErr({ err -> this.error(Dek.ParseInt(err)) })) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) })
+    return visitor.visitU128(when (val tryResult = num.mapErr({ err -> this.error(Dek.ParseInt(err)) })) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) })
 }
 
 public fun <T : DeRecord, V : Visitor> DeRecordWrap<T>.deserializeI8(visitor: V): Result<Value, DeserializeError> {
-    val field = when (val tryResult = this.nextField()) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) }
+    val field = when (val tryResult = this.nextField()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) }
     val num =
         when (val matchVal = field.takeIf { it.startsWith("0x") }?.removePrefix("0x")) {
             null -> {
@@ -438,11 +453,11 @@ public fun <T : DeRecord, V : Visitor> DeRecordWrap<T>.deserializeI8(visitor: V)
                 rustFromStrRadixByte(digits, 16u)
             }
         }
-    return visitor.visitI8(when (val tryResult = num.mapErr({ err -> this.error(Dek.ParseInt(err)) })) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) })
+    return visitor.visitI8(when (val tryResult = num.mapErr({ err -> this.error(Dek.ParseInt(err)) })) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) })
 }
 
 public fun <T : DeRecord, V : Visitor> DeRecordWrap<T>.deserializeI16(visitor: V): Result<Value, DeserializeError> {
-    val field = when (val tryResult = this.nextField()) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) }
+    val field = when (val tryResult = this.nextField()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) }
     val num =
         when (val matchVal = field.takeIf { it.startsWith("0x") }?.removePrefix("0x")) {
             null -> {
@@ -453,11 +468,11 @@ public fun <T : DeRecord, V : Visitor> DeRecordWrap<T>.deserializeI16(visitor: V
                 rustFromStrRadixShort(digits, 16u)
             }
         }
-    return visitor.visitI16(when (val tryResult = num.mapErr({ err -> this.error(Dek.ParseInt(err)) })) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) })
+    return visitor.visitI16(when (val tryResult = num.mapErr({ err -> this.error(Dek.ParseInt(err)) })) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) })
 }
 
 public fun <T : DeRecord, V : Visitor> DeRecordWrap<T>.deserializeI32(visitor: V): Result<Value, DeserializeError> {
-    val field = when (val tryResult = this.nextField()) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) }
+    val field = when (val tryResult = this.nextField()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) }
     val num =
         when (val matchVal = field.takeIf { it.startsWith("0x") }?.removePrefix("0x")) {
             null -> {
@@ -468,11 +483,11 @@ public fun <T : DeRecord, V : Visitor> DeRecordWrap<T>.deserializeI32(visitor: V
                 rustFromStrRadixInt(digits, 16u)
             }
         }
-    return visitor.visitI32(when (val tryResult = num.mapErr({ err -> this.error(Dek.ParseInt(err)) })) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) })
+    return visitor.visitI32(when (val tryResult = num.mapErr({ err -> this.error(Dek.ParseInt(err)) })) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) })
 }
 
 public fun <T : DeRecord, V : Visitor> DeRecordWrap<T>.deserializeI64(visitor: V): Result<Value, DeserializeError> {
-    val field = when (val tryResult = this.nextField()) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) }
+    val field = when (val tryResult = this.nextField()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) }
     val num =
         when (val matchVal = field.takeIf { it.startsWith("0x") }?.removePrefix("0x")) {
             null -> {
@@ -483,11 +498,11 @@ public fun <T : DeRecord, V : Visitor> DeRecordWrap<T>.deserializeI64(visitor: V
                 rustFromStrRadixLong(digits, 16u)
             }
         }
-    return visitor.visitI64(when (val tryResult = num.mapErr({ err -> this.error(Dek.ParseInt(err)) })) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) })
+    return visitor.visitI64(when (val tryResult = num.mapErr({ err -> this.error(Dek.ParseInt(err)) })) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) })
 }
 
 public fun <T : DeRecord, V : Visitor> DeRecordWrap<T>.deserializeI128(visitor: V): Result<Value, DeserializeError> {
-    val field = when (val tryResult = this.nextField()) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) }
+    val field = when (val tryResult = this.nextField()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) }
     val num =
         when (val matchVal = field.takeIf { it.startsWith("0x") }?.removePrefix("0x")) {
             null -> {
@@ -498,24 +513,24 @@ public fun <T : DeRecord, V : Visitor> DeRecordWrap<T>.deserializeI128(visitor: 
                 rustFromStrRadixI128(digits, 16u)
             }
         }
-    return visitor.visitI128(when (val tryResult = num.mapErr({ err -> this.error(Dek.ParseInt(err)) })) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) })
+    return visitor.visitI128(when (val tryResult = num.mapErr({ err -> this.error(Dek.ParseInt(err)) })) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) })
 }
 
 public fun <T : DeRecord, V : Visitor> DeRecordWrap<T>.deserializeF32(visitor: V): Result<Value, DeserializeError> {
-    return visitor.visitF32(when (val tryResult = when (val tryResult = this.nextField()) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) }.parse().mapErr({ err -> this.error(Dek.ParseFloat(err)) })) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) })
+    return visitor.visitF32(when (val tryResult = when (val tryResult = this.nextField()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) }.parse().mapErr({ err -> this.error(Dek.ParseFloat(err)) })) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) })
 }
 
 public fun <T : DeRecord, V : Visitor> DeRecordWrap<T>.deserializeF64(visitor: V): Result<Value, DeserializeError> {
-    return visitor.visitF64(when (val tryResult = when (val tryResult = this.nextField()) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) }.parse().mapErr({ err -> this.error(Dek.ParseFloat(err)) })) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) })
+    return visitor.visitF64(when (val tryResult = when (val tryResult = this.nextField()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) }.parse().mapErr({ err -> this.error(Dek.ParseFloat(err)) })) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) })
 }
 
 public fun <T : DeRecord, V : Visitor> DeRecordWrap<T>.deserializeChar(visitor: V): Result<Value, DeserializeError> {
-    val field = when (val tryResult = this.nextField()) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) }
-    val len = field.chars().count()
+    val field = when (val tryResult = this.nextField()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) }
+    val len = field.rustChars().count()
     if (len != 1) {
-        return Result.Err<Value, DeserializeError>(this.error(Dek.Message("expected single character but got $len characters in '$field'")))
+        return Result.Err<Value, DeserializeError>(this.error(Dek.Message(RustAllocString.from("expected single character but got $len characters in '$field'"))))
     }
-    return visitor.visitChar(field.chars().next()!!)
+    return visitor.visitChar(field.rustChars().next()!!)
 }
 
 public fun <T : DeRecord, V : Visitor> DeRecordWrap<T>.deserializeStr(visitor: V): Result<Value, DeserializeError> = this.nextField().andThen({ f -> visitor.visitBorrowedStr(f) })
@@ -524,7 +539,7 @@ public fun <T : DeRecord, V : Visitor> DeRecordWrap<T>.deserializeString(visitor
 
 public fun <T : DeRecord, V : Visitor> DeRecordWrap<T>.deserializeBytes(visitor: V): Result<Value, DeserializeError> = this.nextFieldBytes().andThen({ f -> visitor.visitBorrowedBytes(f) })
 
-public fun <T : DeRecord, V : Visitor> DeRecordWrap<T>.deserializeByteBuf(visitor: V): Result<Value, DeserializeError> = this.nextFieldBytes().andThen({ f -> visitor.visitByteBuf(f.toVec()) })
+public fun <T : DeRecord, V : Visitor> DeRecordWrap<T>.deserializeByteBuf(visitor: V): Result<Value, DeserializeError> = this.nextFieldBytes().andThen({ f -> visitor.visitByteBuf(Vec.from(f)) })
 
 public fun <T : DeRecord, V : Visitor> DeRecordWrap<T>.deserializeOption(visitor: V): Result<Value, DeserializeError> =
     run {
@@ -565,7 +580,7 @@ public fun <T : DeRecord, V : Visitor> DeRecordWrap<T>.deserializeStruct(name: S
         visitor.visitMap(this)
     }
 
-public fun <T : DeRecord, V : Visitor> DeRecordWrap<T>.deserializeIdentifier(visitor: V): Result<Value, DeserializeError> = Result.Err<Value, DeserializeError>(this.error(Dek.Unsupported("deserialize_identifier".into())))
+public fun <T : DeRecord, V : Visitor> DeRecordWrap<T>.deserializeIdentifier(visitor: V): Result<Value, DeserializeError> = Result.Err<Value, DeserializeError>(this.error(Dek.Unsupported("deserialize_identifier")))
 
 public fun <T : DeRecord, V : Visitor> DeRecordWrap<T>.deserializeEnum(name: String, variants: List<String>, visitor: V): Result<Value, DeserializeError> = visitor.visitEnum(this)
 
@@ -573,12 +588,12 @@ public fun <T : DeRecord, V : Visitor> DeRecordWrap<T>.deserializeIgnoredAny(vis
     // Read and drop the next field.
     // This code is reached, e.g., when trying to deserialize a header
     // that doesn't exist in the destination struct.
-    when (val tryResult = this.nextFieldBytes()) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) }
+    when (val tryResult = this.nextFieldBytes()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Value, DeserializeError>(tryResult.errValue()) }
     return visitor.visitUnit()
 }
 
 public fun <T : DeRecord, V : DeserializeSeed> DeRecordWrap<T>.variantSeed(seed: V): Result<Pair<Value, DeRecordWrap<T>>, DeserializeError> {
-    val variantName = when (val tryResult = this.nextField()) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Pair<Value, DeRecordWrap<T>>, DeserializeError>(tryResult.errValue()) }
+    val variantName = when (val tryResult = this.nextField()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Pair<Value, DeRecordWrap<T>>, DeserializeError>(tryResult.errValue()) }
     return seed.deserialize(variantName.intoDeserializer()).map({ v -> Pair(v, this) })
 }
 
@@ -609,7 +624,7 @@ public fun <T : DeRecord, U : DeserializeSeed> DeRecordWrap<T>.nextElementSeed(s
 public fun <T : DeRecord, K : DeserializeSeed> DeRecordWrap<T>.nextKeySeed(seed: K): Result<Value?, DeserializeError> {
     check(this.hasHeaders())
     val field1 =
-        when (val matchVal = when (val tryResult = this.nextHeaderBytes()) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Value?, DeserializeError>(tryResult.errValue()) }) {
+        when (val matchVal = when (val tryResult = this.nextHeaderBytes()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Value?, DeserializeError>(tryResult.errValue()) }) {
             null -> { return Result.Ok<Value?, DeserializeError>(null) }
             else -> {
                 val field = matchVal
@@ -625,24 +640,23 @@ public fun <T : DeRecord, K : DeserializeSeed> DeRecordWrap<T>.nextValueSeed(see
  * An Serde deserialization error.
  */
 public open class DeserializeError(
-    public var field: ULong?,
-    public var kind: DeserializeErrorKind,
+    internal var field: ULong?,
+    internal var kind: DeserializeErrorKind,
 ) : SerdeError, StdError {
     public open fun clone(): DeserializeError = DeserializeError(field, kind)
 
     public open fun description(): String = this.kind.description()
 
-    public open fun fmt(f: StringBuilder) {
+    public open fun fmt(f: StringBuilder): Result<Unit, io.github.kotlinmania.rustlang.core.fmt.Error> =
         when (val matchVal = this.field) {
             null -> {
-                f.append("${this.kind}")
+                run { f.append("${this.kind}"); Result.Ok<Unit, io.github.kotlinmania.rustlang.core.fmt.Error>(Unit) }
             }
             else -> {
                 val field = matchVal
-                f.append("field $field: ${this.kind}")
+                run { f.append("field $field: ${this.kind}"); Result.Ok<Unit, io.github.kotlinmania.rustlang.core.fmt.Error>(Unit) }
             }
         }
-    }
 
     /**
      * Return the field index (starting at 0) of this error, if available.
@@ -666,11 +680,11 @@ public sealed class DeserializeErrorKind {
     /**
      * A generic Serde deserialization error.
      */
-    public data class Message(public var value: String) : DeserializeErrorKind()
+    public data class Message(public var value: RustAllocString) : DeserializeErrorKind()
     /**
      * A generic Serde unsupported error.
      */
-    public data class Unsupported(public var value: String) : DeserializeErrorKind()
+    public data class Unsupported(public var value: RustAllocString) : DeserializeErrorKind()
     /**
      * This error occurs when a Rust type expects to decode another field
      * from a row, but no more fields exist.
@@ -697,76 +711,75 @@ public sealed class DeserializeErrorKind {
 
     public fun rustEquals(other: DeserializeErrorKind): Boolean = this == other
 
-    public open fun fmt(f: StringBuilder) {
+    public open fun fmt(f: StringBuilder): Result<Unit, io.github.kotlinmania.rustlang.core.fmt.Error> =
         when (this) {
-            is Message -> {
-                val (msg) = this as Message
-                f.append("$msg")
+            is DeserializeErrorKind.Message -> {
+                val (msg) = this
+                run { f.append("$msg"); Result.Ok<Unit, io.github.kotlinmania.rustlang.core.fmt.Error>(Unit) }
             }
-            is Unsupported -> {
-                val (which) = this as Unsupported
-                f.append("unsupported deserializer method: $which")
+            is DeserializeErrorKind.Unsupported -> {
+                val (which) = this
+                run { f.append("unsupported deserializer method: $which"); Result.Ok<Unit, io.github.kotlinmania.rustlang.core.fmt.Error>(Unit) }
             }
-            UnexpectedEndOfRow -> f.append("${this.description()}")
-            is InvalidUtf8 -> {
-                val (err) = this as InvalidUtf8
+            DeserializeErrorKind.UnexpectedEndOfRow -> run { f.append("${this.description()}"); Result.Ok<Unit, io.github.kotlinmania.rustlang.core.fmt.Error>(Unit) }
+            is DeserializeErrorKind.InvalidUtf8 -> {
+                val (err) = this
                 err.fmt(f)
             }
-            is ParseBool -> {
-                val (err1) = this as ParseBool
+            is DeserializeErrorKind.ParseBool -> {
+                val (err1) = this
                 err1.fmt(f)
             }
-            is ParseInt -> {
-                val (err2) = this as ParseInt
+            is DeserializeErrorKind.ParseInt -> {
+                val (err2) = this
                 err2.fmt(f)
             }
-            is ParseFloat -> {
-                val (err3) = this as ParseFloat
+            is DeserializeErrorKind.ParseFloat -> {
+                val (err3) = this
                 err3.fmt(f)
             }
         }
-    }
 
     public open fun description(): String =
         when (this) {
-            is Message -> "deserialization error"
-            is Unsupported -> "unsupported deserializer method"
-            UnexpectedEndOfRow -> "expected field, but got end of row"
-            is InvalidUtf8 -> {
-                val (err) = this as InvalidUtf8
+            is DeserializeErrorKind.Message -> "deserialization error"
+            is DeserializeErrorKind.Unsupported -> "unsupported deserializer method"
+            DeserializeErrorKind.UnexpectedEndOfRow -> "expected field, but got end of row"
+            is DeserializeErrorKind.InvalidUtf8 -> {
+                val (err) = this
                 err.description()
             }
-            is ParseBool -> {
-                val (err1) = this as ParseBool
+            is DeserializeErrorKind.ParseBool -> {
+                val (err1) = this
                 err1.description()
             }
-            is ParseInt -> {
-                val (err2) = this as ParseInt
+            is DeserializeErrorKind.ParseInt -> {
+                val (err2) = this
                 err2.description()
             }
-            is ParseFloat -> {
-                val (err3) = this as ParseFloat
+            is DeserializeErrorKind.ParseFloat -> {
+                val (err3) = this
                 err3.description()
             }
         }
 }
 
-public fun tryPositiveInteger128(s: String): U128? = s.parse().ok()
+internal fun tryPositiveInteger128(s: String): U128? = s.parse().ok()
 
-public fun tryNegativeInteger128(s: String): I128? = s.parse().ok()
+internal fun tryNegativeInteger128(s: String): I128? = s.parse().ok()
 
-public fun tryPositiveInteger64(s: String): ULong? = (s.toULongOrNull()?.let { Result.Ok<ULong, String>(it) } ?: Result.Err<ULong, String>("failed to parse ULong")).ok()
+internal fun tryPositiveInteger64(s: String): ULong? = (s.toULongOrNull()?.let { Result.Ok<ULong, String>(it) } ?: Result.Err<ULong, String>("failed to parse ULong")).ok()
 
-public fun tryNegativeInteger64(s: String): Long? = (s.toLongOrNull()?.let { Result.Ok<Long, String>(it) } ?: Result.Err<Long, String>("failed to parse Long")).ok()
+internal fun tryNegativeInteger64(s: String): Long? = (s.toLongOrNull()?.let { Result.Ok<Long, String>(it) } ?: Result.Err<Long, String>("failed to parse Long")).ok()
 
-public fun tryFloat(s: String): Double? = (s.toDoubleOrNull()?.let { Result.Ok<Double, String>(it) } ?: Result.Err<Double, String>("failed to parse Double")).ok()
+internal fun tryFloat(s: String): Double? = (s.toDoubleOrNull()?.let { Result.Ok<Double, String>(it) } ?: Result.Err<Double, String>("failed to parse Double")).ok()
 
-public fun tryPositiveInteger64Bytes(s: List<UByte>): ULong? = String.fromUtf8(s).ok()?.let({ s1 -> (s1.toULongOrNull()?.let { Result.Ok<ULong, String>(it) } ?: Result.Err<ULong, String>("failed to parse ULong")).ok() })
+internal fun tryPositiveInteger64Bytes(s: List<UByte>): ULong? = fromUtf8(s).ok()?.let({ s1 -> (s1.toULongOrNull()?.let { Result.Ok<ULong, String>(it) } ?: Result.Err<ULong, String>("failed to parse ULong")).ok() })
 
-public fun tryNegativeInteger64Bytes(s: List<UByte>): Long? = String.fromUtf8(s).ok()?.let({ s1 -> (s1.toLongOrNull()?.let { Result.Ok<Long, String>(it) } ?: Result.Err<Long, String>("failed to parse Long")).ok() })
+internal fun tryNegativeInteger64Bytes(s: List<UByte>): Long? = fromUtf8(s).ok()?.let({ s1 -> (s1.toLongOrNull()?.let { Result.Ok<Long, String>(it) } ?: Result.Err<Long, String>("failed to parse Long")).ok() })
 
-public fun tryPositiveInteger128Bytes(s: List<UByte>): U128? = String.fromUtf8(s).ok()?.let({ s1 -> s1.parse().ok() })
+internal fun tryPositiveInteger128Bytes(s: List<UByte>): U128? = fromUtf8(s).ok()?.let({ s1 -> s1.parse().ok() })
 
-public fun tryNegativeInteger128Bytes(s: List<UByte>): I128? = String.fromUtf8(s).ok()?.let({ s1 -> s1.parse().ok() })
+internal fun tryNegativeInteger128Bytes(s: List<UByte>): I128? = fromUtf8(s).ok()?.let({ s1 -> s1.parse().ok() })
 
-public fun tryFloatBytes(s: List<UByte>): Double? = String.fromUtf8(s).ok()?.let({ s1 -> (s1.toDoubleOrNull()?.let { Result.Ok<Double, String>(it) } ?: Result.Err<Double, String>("failed to parse Double")).ok() })
+internal fun tryFloatBytes(s: List<UByte>): Double? = fromUtf8(s).ok()?.let({ s1 -> (s1.toDoubleOrNull()?.let { Result.Ok<Double, String>(it) } ?: Result.Err<Double, String>("failed to parse Double")).ok() })

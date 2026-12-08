@@ -10,10 +10,22 @@ import io.github.kotlinmania.csv.error.ErrorKind
 import io.github.kotlinmania.csv.error.Result
 import io.github.kotlinmania.csv.error.Utf8Error
 import io.github.kotlinmania.csv.stringrecord.StringRecord
+import io.github.kotlinmania.csvcore.readrecordresult.*
+import io.github.kotlinmania.rustlang.alloc.io.buffered.bufreader.BufReader
+import io.github.kotlinmania.rustlang.alloc.io.error.new
 import io.github.kotlinmania.rustlang.core.clone.clone
+import io.github.kotlinmania.rustlang.core.io.seek.Seek
+import io.github.kotlinmania.rustlang.core.io.seek.SeekFrom
+import io.github.kotlinmania.rustlang.core.marker.PhantomData
 import io.github.kotlinmania.rustlang.core.num.checkedAdd
+import io.github.kotlinmania.rustlang.core.slice.getMut
 import io.github.kotlinmania.rustlang.core.slice.len
 import io.github.kotlinmania.rustlang.core.str.len
+import io.github.kotlinmania.rustlang.std.fs.File
+import io.github.kotlinmania.rustlang.std.path.Path
+import io.github.kotlinmania.serdecore.de.DeserializeOwned
+import io.github.kotlinmania.csvcore.Reader as CoreReader
+import io.github.kotlinmania.csvcore.ReaderBuilder as CoreReaderBuilder
 import io.github.kotlinmania.rustlang.core.result.Result as RustResult
 
 /**
@@ -25,9 +37,9 @@ import io.github.kotlinmania.rustlang.core.result.Result as RustResult
  */
 public open class ReaderBuilder(
     public var capacity: Int,
-    public var flexible: Boolean,
-    public var hasHeaders: Boolean,
-    public var trim: Trim,
+    internal var flexible: Boolean,
+    internal var hasHeaders: Boolean,
+    internal var trim: Trim,
     /**
      * The underlying CSV parser builder.
      *
@@ -49,19 +61,21 @@ public open class ReaderBuilder(
      * ```kotlin
      * import csv.ReaderBuilder
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
-     * fun example(): Result<Unit> {
-     *     var rdr = ReaderBuilder.new().fromPath("foo.csv").getOrElse { return Result.failure(it) }
+     * fun example(): Result<Unit, Error> {
+     *     var rdr = when (val tryResult = ReaderBuilder.new().fromPath("foo.csv")) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
      *     for (result in rdr.records()) {
-     *         val record = result.getOrElse { return Result.failure(it) }
+     *         val record = when (val tryResult = result) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
      *         println("$record")
      *     }
-     *     return Result.success(Unit)
+     *     return Result.Ok<Unit, Error>(Unit)
      * }
+     * return Result.Ok(Unit)
      * ```
      */
     public open fun fromPath(path: Path): Result<Reader<File>> {
-        return RustResult.Ok(Reader.new(this, when (val tryResult = File.open(path)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err(tryResult.errValue()) }))
+        return RustResult.Ok(Reader.new(this, when (val tryResult = File.open(path)) { is RustResult.Ok -> tryResult.okValue(); is RustResult.Err -> return RustResult.Err(tryResult.errValue()) }))
     }
 
     /**
@@ -75,19 +89,21 @@ public open class ReaderBuilder(
      * ```kotlin
      * import csv.ReaderBuilder
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
-     * fun example(): Result<Unit> {
+     * fun example(): Result<Unit, Error> {
      *     val data = "city,country,pop\nBoston,United States,4628910\nConcord,United States,42695\n"
      *     var rdr = ReaderBuilder.new().fromReader(data.encodeToByteArray().map { it.toUByte() })
      *     for (result in rdr.records()) {
-     *         val record = result.getOrElse { return Result.failure(it) }
+     *         val record = when (val tryResult = result) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
      *         println("$record")
      *     }
-     *     return Result.success(Unit)
+     *     return Result.Ok<Unit, Error>(Unit)
      * }
+     * return Result.Ok(Unit)
      * ```
      */
-    public open fun <R : Read<R>> fromReader(rdr: R): Reader<R> = Reader.new(this, rdr)
+    public open fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> fromReader(rdr: R): Reader<R> = Reader.new(this, rdr)
 
     /**
      * The field delimiter to use when parsing CSV.
@@ -99,22 +115,24 @@ public open class ReaderBuilder(
      * ```kotlin
      * import csv.ReaderBuilder
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
-     * fun example(): Result<Unit> {
+     * fun example(): Result<Unit, Error> {
      *     val data = "city;country;pop\nBoston;United States;4628910\n"
      *     var rdr = ReaderBuilder.new().delimiter(59u.toUByte()).fromReader(data.encodeToByteArray().map { it.toUByte() })
      *     return when (val matchVal = rdr.records().next()) {
      *         null -> {
-     *             Result.failure(From.from("expected at least one record but got none"))
+     *             Result.Err<Unit, Error>(From.from("expected at least one record but got none"))
      *         }
      *         else -> {
      *             val result = matchVal
-     *             val record = result.getOrElse { return Result.failure(it) }
-     *             check(record == mutableListOf("Boston", "United States", "4628910"))
-     *             Result.success(Unit)
+     *             val record = when (val tryResult = result) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *             check(record == Vec.from(listOf("Boston", "United States", "4628910")))
+     *             Result.Ok<Unit, Error>(Unit)
      *         }
      *     }
      * }
+     * return Result.Ok(Unit)
      * ```
      */
     public open fun delimiter(delimiter: UByte): ReaderBuilder {
@@ -141,35 +159,37 @@ public open class ReaderBuilder(
      * ```kotlin
      * import csv.ReaderBuilder
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
-     * fun example(): Result<Unit> {
+     * fun example(): Result<Unit, Error> {
      *     val data = "city,country,pop\nBoston,United States,4628910\n"
      *     var rdr = ReaderBuilder.new().hasHeaders(false).fromReader(data.encodeToByteArray().map { it.toUByte() })
      *     var iter = rdr.records()
      *     // Read the first record.
      *     when (val matchVal = iter.next()) {
      *         null -> {
-     *             return Result.failure(From.from("expected at least two records but got none"))
+     *             return Result.Err<Unit, Error>(From.from("expected at least two records but got none"))
      *         }
      *         else -> {
      *             val result = matchVal
-     *             val record = result.getOrElse { return Result.failure(it) }
-     *             check(record == mutableListOf("city", "country", "pop"))
+     *             val record = when (val tryResult = result) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *             check(record == Vec.from(listOf("city", "country", "pop")))
      *         }
      *     }
      *     // Read the second record.
      *     when (val matchVal1 = iter.next()) {
      *         null -> {
-     *             return Result.failure(From.from("expected at least two records but got one"))
+     *             return Result.Err<Unit, Error>(From.from("expected at least two records but got one"))
      *         }
      *         else -> {
      *             val result1 = matchVal1
-     *             val record1 = result1.getOrElse { return Result.failure(it) }
-     *             check(record1 == mutableListOf("Boston", "United States", "4628910"))
+     *             val record1 = when (val tryResult = result1) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *             check(record1 == Vec.from(listOf("Boston", "United States", "4628910")))
      *         }
      *     }
-     *     return Result.success(Unit)
+     *     return Result.Ok<Unit, Error>(Unit)
      * }
+     * return Result.Ok(Unit)
      * ```
      */
     public open fun hasHeaders(yes: Boolean): ReaderBuilder {
@@ -191,23 +211,25 @@ public open class ReaderBuilder(
      * ```kotlin
      * import csv.ReaderBuilder
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
-     * fun example(): Result<Unit> {
+     * fun example(): Result<Unit, Error> {
      *     // Notice that the first row is missing the population count.
      *     val data = "city,country,pop\nBoston,United States\n"
      *     var rdr = ReaderBuilder.new().flexible(true).fromReader(data.encodeToByteArray().map { it.toUByte() })
      *     return when (val matchVal = rdr.records().next()) {
      *         null -> {
-     *             Result.failure(From.from("expected at least one record but got none"))
+     *             Result.Err<Unit, Error>(From.from("expected at least one record but got none"))
      *         }
      *         else -> {
      *             val result = matchVal
-     *             val record = result.getOrElse { return Result.failure(it) }
-     *             check(record == mutableListOf("Boston", "United States"))
-     *             Result.success(Unit)
+     *             val record = when (val tryResult = result) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *             check(record == Vec.from(listOf("Boston", "United States")))
+     *             Result.Ok<Unit, Error>(Unit)
      *         }
      *     }
      * }
+     * return Result.Ok(Unit)
      * ```
      *
      * # Example: flexible records disabled
@@ -219,15 +241,17 @@ public open class ReaderBuilder(
      * ```kotlin
      * import csv.ErrorKind
      * import csv.ReaderBuilder
+     * import io.github.kotlinmania.rustlang.alloc.string.RustAllocString
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
-     * fun example(): Result<Unit> {
+     * fun example(): Result<Unit, Error> {
      *     // Notice that the first row is missing the population count.
      *     val data = "city,country,pop\nBoston,United States\n"
      *     var rdr = ReaderBuilder.new().flexible(false).fromReader(data.encodeToByteArray().map { it.toUByte() })
      *     return when (val matchVal = rdr.records().next()) {
-     *         is Some -> {
-     *             val (err) = matchVal as Err
+     *         is Err -> {
+     *             val err = matchVal.errValue()
      *             when (val matchVal1 = err.kind()) {
      *                 is ErrorKind.UnequalLengths -> {
      *                     val expectedLen = matchVal1.expectedLen
@@ -236,16 +260,16 @@ public open class ReaderBuilder(
      *                     check(expectedLen == 3)
      *                     // ... but the first row has only 2 fields.
      *                     check(len == 2)
-     *                     Result.success(Unit)
+     *                     Result.Ok<Unit, Error>(Unit)
      *                 }
      *                 else -> {
      *                     val wrong = matchVal1
-     *                     Result.failure(From.from("expected UnequalLengths error but got $wrong"))
+     *                     Result.Err<Unit, Error>(From.from(RustAllocString.from("expected UnequalLengths error but got $wrong")))
      *                 }
      *             }
      *         }
      *         else -> {
-     *             Result.failure(From.from("expected at least one errored record but got none"))
+     *             Result.Err<Unit, Error>(From.from("expected at least one errored record but got none"))
      *         }
      *     }
      * }
@@ -283,14 +307,16 @@ public open class ReaderBuilder(
      * import csv.StringRecord
      * import csv.Trim
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
-     * fun example(): Result<Unit> {
+     * fun example(): Result<Unit, Error> {
      *     val data = "city ,   country ,  pop\nBoston,\"\n   United States\",4628910\nConcord,   United States   ,42695\n"
      *     var rdr = ReaderBuilder.new().trim(Trim.All).fromReader(data.encodeToByteArray().map { it.toUByte() })
-     *     val records = rdr.records().collect<Result<List<StringRecord>>>().getOrElse { return Result.failure(it) }
-     *     check(records == mutableListOf(mutableListOf("Boston", "United States", "4628910"), mutableListOf("Concord", "United States", "42695")))
-     *     return Result.success(Unit)
+     *     val records = when (val tryResult = rdr.records().collect<Result<Vec<StringRecord, Global>, csv.Error>>()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     check(records == Vec.from(listOf(Vec.from(listOf("Boston", "United States", "4628910")), Vec.from(listOf("Concord", "United States", "42695")))))
+     *     return Result.Ok<Unit, Error>(Unit)
      * }
+     * return Result.Ok(Unit)
      * ```
      */
     public open fun trim(trim: Trim): ReaderBuilder {
@@ -311,22 +337,24 @@ public open class ReaderBuilder(
      * import csv.ReaderBuilder
      * import csv.Terminator
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
-     * fun example(): Result<Unit> {
+     * fun example(): Result<Unit, Error> {
      *     val data = "city,country,pop\$Boston,United States,4628910"
      *     var rdr = ReaderBuilder.new().terminator(Terminator.Any(36u.toUByte())).fromReader(data.encodeToByteArray().map { it.toUByte() })
      *     return when (val matchVal = rdr.records().next()) {
      *         null -> {
-     *             Result.failure(From.from("expected at least one record but got none"))
+     *             Result.Err<Unit, Error>(From.from("expected at least one record but got none"))
      *         }
      *         else -> {
      *             val result = matchVal
-     *             val record = result.getOrElse { return Result.failure(it) }
-     *             check(record == mutableListOf("Boston", "United States", "4628910"))
-     *             Result.success(Unit)
+     *             val record = when (val tryResult = result) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *             check(record == Vec.from(listOf("Boston", "United States", "4628910")))
+     *             Result.Ok<Unit, Error>(Unit)
      *         }
      *     }
      * }
+     * return Result.Ok(Unit)
      * ```
      */
     public open fun terminator(term: Terminator): ReaderBuilder {
@@ -344,22 +372,24 @@ public open class ReaderBuilder(
      * ```kotlin
      * import csv.ReaderBuilder
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
-     * fun example(): Result<Unit> {
+     * fun example(): Result<Unit, Error> {
      *     val data = "city,country,pop\nBoston,United States',4628910\n"
      *     var rdr = ReaderBuilder.new().quote(39u.toUByte()).fromReader(data.encodeToByteArray().map { it.toUByte() })
      *     return when (val matchVal = rdr.records().next()) {
      *         null -> {
-     *             Result.failure(From.from("expected at least one record but got none"))
+     *             Result.Err<Unit, Error>(From.from("expected at least one record but got none"))
      *         }
      *         else -> {
      *             val result = matchVal
-     *             val record = result.getOrElse { return Result.failure(it) }
-     *             check(record == mutableListOf("Boston", "United States", "4628910"))
-     *             Result.success(Unit)
+     *             val record = when (val tryResult = result) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *             check(record == Vec.from(listOf("Boston", "United States", "4628910")))
+     *             Result.Ok<Unit, Error>(Unit)
      *         }
      *     }
      * }
+     * return Result.Ok(Unit)
      * ```
      */
     public open fun quote(quote: UByte): ReaderBuilder {
@@ -380,22 +410,24 @@ public open class ReaderBuilder(
      * ```kotlin
      * import csv.ReaderBuilder
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
-     * fun example(): Result<Unit> {
+     * fun example(): Result<Unit, Error> {
      *     val data = "city,country,pop\nBoston,\"The \\\"United\\\" States\",4628910\n"
      *     var rdr = ReaderBuilder.new().escape(92u.toUByte()).fromReader(data.encodeToByteArray().map { it.toUByte() })
      *     return when (val matchVal = rdr.records().next()) {
      *         null -> {
-     *             Result.failure(From.from("expected at least one record but got none"))
+     *             Result.Err<Unit, Error>(From.from("expected at least one record but got none"))
      *         }
      *         else -> {
      *             val result = matchVal
-     *             val record = result.getOrElse { return Result.failure(it) }
-     *             check(record == mutableListOf("Boston", "The \"United\" States", "4628910"))
-     *             Result.success(Unit)
+     *             val record = when (val tryResult = result) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *             check(record == Vec.from(listOf("Boston", "The \"United\" States", "4628910")))
+     *             Result.Ok<Unit, Error>(Unit)
      *         }
      *     }
      * }
+     * return Result.Ok(Unit)
      * ```
      */
     public open fun escape(escape: UByte?): ReaderBuilder {
@@ -414,22 +446,24 @@ public open class ReaderBuilder(
      * ```kotlin
      * import csv.ReaderBuilder
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
-     * fun example(): Result<Unit> {
+     * fun example(): Result<Unit, Error> {
      *     val data = "city,country,pop\nBoston,\"The \"\"United\"\" States\",4628910\n"
      *     var rdr = ReaderBuilder.new().doubleQuote(false).fromReader(data.encodeToByteArray().map { it.toUByte() })
      *     return when (val matchVal = rdr.records().next()) {
      *         null -> {
-     *             Result.failure(From.from("expected at least one record but got none"))
+     *             Result.Err<Unit, Error>(From.from("expected at least one record but got none"))
      *         }
      *         else -> {
      *             val result = matchVal
-     *             val record = result.getOrElse { return Result.failure(it) }
-     *             check(record == mutableListOf("Boston", "The \"United\"\" States\"", "4628910"))
-     *             Result.success(Unit)
+     *             val record = when (val tryResult = result) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *             check(record == Vec.from(listOf("Boston", "The \"United\"\" States\"", "4628910")))
+     *             Result.Ok<Unit, Error>(Unit)
      *         }
      *     }
      * }
+     * return Result.Ok(Unit)
      * ```
      */
     public open fun doubleQuote(yes: Boolean): ReaderBuilder {
@@ -448,22 +482,24 @@ public open class ReaderBuilder(
      * ```kotlin
      * import csv.ReaderBuilder
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
-     * fun example(): Result<Unit> {
+     * fun example(): Result<Unit, Error> {
      *     val data = "city,country,pop\nBoston,\"The United States,4628910\n"
      *     var rdr = ReaderBuilder.new().quoting(false).fromReader(data.encodeToByteArray().map { it.toUByte() })
      *     return when (val matchVal = rdr.records().next()) {
      *         null -> {
-     *             Result.failure(From.from("expected at least one record but got none"))
+     *             Result.Err<Unit, Error>(From.from("expected at least one record but got none"))
      *         }
      *         else -> {
      *             val result = matchVal
-     *             val record = result.getOrElse { return Result.failure(it) }
-     *             check(record == mutableListOf("Boston", "\"The United States", "4628910"))
-     *             Result.success(Unit)
+     *             val record = when (val tryResult = result) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *             check(record == Vec.from(listOf("Boston", "\"The United States", "4628910")))
+     *             Result.Ok<Unit, Error>(Unit)
      *         }
      *     }
      * }
+     * return Result.Ok(Unit)
      * ```
      */
     public open fun quoting(yes: Boolean): ReaderBuilder {
@@ -484,22 +520,24 @@ public open class ReaderBuilder(
      * ```kotlin
      * import csv.ReaderBuilder
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
-     * fun example(): Result<Unit> {
+     * fun example(): Result<Unit, Error> {
      *     val data = "city,country,pop\n#Concord,United States,42695\nBoston,United States,4628910\n"
      *     var rdr = ReaderBuilder.new().comment(35u.toUByte()).fromReader(data.encodeToByteArray().map { it.toUByte() })
      *     return when (val matchVal = rdr.records().next()) {
      *         null -> {
-     *             Result.failure(From.from("expected at least one record but got none"))
+     *             Result.Err<Unit, Error>(From.from("expected at least one record but got none"))
      *         }
      *         else -> {
      *             val result = matchVal
-     *             val record = result.getOrElse { return Result.failure(it) }
-     *             check(record == mutableListOf("Boston", "United States", "4628910"))
-     *             Result.success(Unit)
+     *             val record = when (val tryResult = result) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *             check(record == Vec.from(listOf("Boston", "United States", "4628910")))
+     *             Result.Ok<Unit, Error>(Unit)
      *         }
      *     }
      * }
+     * return Result.Ok(Unit)
      * ```
      */
     public open fun comment(comment: UByte?): ReaderBuilder {
@@ -519,22 +557,24 @@ public open class ReaderBuilder(
      * ```kotlin
      * import csv.ReaderBuilder
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
-     * fun example(): Result<Unit> {
+     * fun example(): Result<Unit, Error> {
      *     val data = "city\u001fcountry\u001fpop\u001eBoston\u001fUnited States\u001f4628910"
      *     var rdr = ReaderBuilder.new().ascii().fromReader(data.encodeToByteArray().map { it.toUByte() })
      *     return when (val matchVal = rdr.records().next()) {
      *         null -> {
-     *             Result.failure(From.from("expected at least one record but got none"))
+     *             Result.Err<Unit, Error>(From.from("expected at least one record but got none"))
      *         }
      *         else -> {
      *             val result = matchVal
-     *             val record = result.getOrElse { return Result.failure(it) }
-     *             check(record == mutableListOf("Boston", "United States", "4628910"))
-     *             Result.success(Unit)
+     *             val record = when (val tryResult = result) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *             check(record == Vec.from(listOf("Boston", "United States", "4628910")))
+     *             Result.Ok<Unit, Error>(Unit)
      *         }
      *     }
      * }
+     * return Result.Ok(Unit)
      * ```
      */
     public open fun ascii(): ReaderBuilder {
@@ -577,14 +617,16 @@ public open class ReaderBuilder(
          * import csv.ReaderBuilder
          * import csv.StringRecord
          * import io.github.kotlinmania.rustlang.core.error.Error
+         * import io.github.kotlinmania.rustlang.core.result.Result
          *
-         * fun example(): Result<Unit> {
+         * fun example(): Result<Unit, Error> {
          *     val data = "city,country,pop\nBoston,United States,4628910\nConcord,United States,42695\n"
          *     var rdr = ReaderBuilder.new().fromReader(data.encodeToByteArray().map { it.toUByte() })
-         *     val records = rdr.records().collect<Result<List<StringRecord>>>().getOrElse { return Result.failure(it) }
-         *     check(records == mutableListOf(mutableListOf("Boston", "United States", "4628910"), mutableListOf("Concord", "United States", "42695")))
-         *     return Result.success(Unit)
+         *     val records = when (val tryResult = rdr.records().collect<Result<Vec<StringRecord, Global>, csv.Error>>()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+         *     check(records == Vec.from(listOf(Vec.from(listOf("Boston", "United States", "4628910")), Vec.from(listOf("Concord", "United States", "42695")))))
+         *     return Result.Ok<Unit, Error>(Unit)
          * }
+         * return Result.Ok(Unit)
          * ```
          */
         public fun new(): ReaderBuilder = ReaderBuilder.default()
@@ -612,22 +654,24 @@ public open class ReaderBuilder(
  * ```kotlin
  * import csv.ReaderBuilder
  * import io.github.kotlinmania.rustlang.core.error.Error
+ * import io.github.kotlinmania.rustlang.core.result.Result
  *
- * fun example(): Result<Unit> {
+ * fun example(): Result<Unit, Error> {
  *     val data = "city;country;pop\nBoston;United States;4628910\n"
  *     var rdr = ReaderBuilder.new().delimiter(59u.toUByte()).fromReader(data.encodeToByteArray().map { it.toUByte() })
  *     return when (val matchVal = rdr.records().next()) {
  *         null -> {
- *             Result.failure(From.from("expected at least one record but got none"))
+ *             Result.Err<Unit, Error>(From.from("expected at least one record but got none"))
  *         }
  *         else -> {
  *             val result = matchVal
- *             val record = result.getOrElse { return Result.failure(it) }
- *             check(record == mutableListOf("Boston", "United States", "4628910"))
- *             Result.success(Unit)
+ *             val record = when (val tryResult = result) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+ *             check(record == Vec.from(listOf("Boston", "United States", "4628910")))
+ *             Result.Ok<Unit, Error>(Unit)
  *         }
  *     }
  * }
+ * return Result.Ok(Unit)
  * ```
  *
  * # Error handling
@@ -687,970 +731,12 @@ public open class Reader<R>(
      */
     public var state: ReaderState,
 ) {
-    /**
-     * Returns a borrowed iterator over deserialized records.
-     *
-     * Each item yielded by this iterator is a `Result<D, Error>`.
-     * Therefore, in order to access the record, callers must handle the
-     * possibility of error (typically with `tryBlock` or `?`).
-     *
-     * If `hasHeaders` was enabled via a `ReaderBuilder` (which is the
-     * default), then this does not include the first record. Additionally,
-     * if `hasHeaders` is enabled, then deserializing into a struct will
-     * automatically align the values in each row to the fields of a struct
-     * based on the header row.
-     *
-     * # Example
-     *
-     * This shows how to deserialize CSV data into normal Rust structs. The
-     * fields of the header row are used to match up the values in each row
-     * to the fields of the struct.
-     *
-     * ```kotlin
-     * import io.github.kotlinmania.rustlang.core.error.Error
-     *
-     * open class Row(
-     *     public var city: String,
-     *     public var country: String,
-     *     @serde(rename = "popcount")
-     *     public var population: ULong,
-     * )
-     * fun example(): Result<Unit> {
-     *     val data = "city,country,popcount\nBoston,United States,4628910\n"
-     *     var rdr = Reader.fromReader(data.encodeToByteArray().map { it.toUByte() })
-     *     var iter = rdr.deserialize()
-     *     return when (val matchVal = iter.next()) {
-     *         null -> {
-     *             Result.failure(From.from("expected at least one record but got none"))
-     *         }
-     *         else -> {
-     *             val result = matchVal
-     *             val record: Row = result.getOrElse { return Result.failure(it) }
-     *             check(record == Row(city = "Boston".toString(), country = "United States".toString(), population = 4628910uL))
-     *             Result.success(Unit)
-     *         }
-     *     }
-     * }
-     * ```
-     *
-     * # Rules
-     *
-     * For the most part, any Rust type that maps straight-forwardly to a CSV
-     * record is supported. This includes maps, structs, tuples and tuple
-     * structs. Other Rust types, such as `List`s, arrays, and enums have
-     * a more complicated story. In general, when working with CSV data, one
-     * should avoid *nested sequences* as much as possible.
-     *
-     * Maps, structs, tuples and tuple structs map to CSV records in a simple
-     * way. Tuples and tuple structs decode their fields in the order that
-     * they are defined. Structs will do the same only if `hasHeaders` has
-     * been disabled using [`ReaderBuilder`](struct.ReaderBuilder.html),
-     * otherwise, structs and maps are deserialized based on the fields
-     * defined in the header row. (If there is no header row, then
-     * deserializing into a map will result in an error.)
-     *
-     * Nested sequences are supported in a limited capacity. Namely, they
-     * are flattened. As a result, it's often useful to use a `List` to capture
-     * a "tail" of fields in a record:
-     *
-     * ```kotlin
-     * import io.github.kotlinmania.rustlang.core.error.Error
-     *
-     * open class Row(public var label: String, public var values: List<Int>)
-     * fun example(): Result<Unit> {
-     *     val data = "foo,1,2,3"
-     *     var rdr = ReaderBuilder.new().hasHeaders(false).fromReader(data.encodeToByteArray().map { it.toUByte() })
-     *     var iter = rdr.deserialize()
-     *     return when (val matchVal = iter.next()) {
-     *         null -> {
-     *             Result.failure(From.from("expected at least one record but got none"))
-     *         }
-     *         else -> {
-     *             val result = matchVal
-     *             val record: Row = result.getOrElse { return Result.failure(it) }
-     *             check(record == Row(label = "foo".toString(), values = mutableListOf(1, 2, 3)))
-     *             Result.success(Unit)
-     *         }
-     *     }
-     * }
-     * ```
-     *
-     * In the above example, adding another field to the `Row` struct after
-     * the `values` field will result in a deserialization error. This is
-     * because the deserializer doesn't know when to stop reading fields
-     * into the `values` vector, so it will consume the rest of the fields in
-     * the record leaving none left over for the additional field.
-     *
-     * Finally, simple enums in Rust can be deserialized as well. Namely,
-     * enums must either be variants with no arguments or variants with a
-     * single argument. Variants with no arguments are deserialized based on
-     * which variant name the field matches. Variants with a single argument
-     * are deserialized based on which variant can store the data. The latter
-     * is only supported when using "untagged" enum deserialization. The
-     * following example shows both forms in action:
-     *
-     * ```kotlin
-     * import io.github.kotlinmania.rustlang.core.error.Error
-     *
-     * @serde(renameAll = "lowercase")
-     * sealed class Label {
-     *     public data object Celsius : Label()
-     *     public data object Fahrenheit : Label()
-     *
-     *     public fun rustEquals(other: Label): Boolean = this == other
-     *
-     *     private fun kmDiscriminant(): Int =
-     *         when (this) {
-     *         Celsius -> 0
-     *         Fahrenheit -> 1
-     *         }
-     *
-     *     public fun toByte(): Byte = kmDiscriminant().toByte()
-     *
-     *     public fun toUByte(): UByte = kmDiscriminant().toUByte()
-     *
-     *     public fun toShort(): Short = kmDiscriminant().toShort()
-     *
-     *     public fun toUShort(): UShort = kmDiscriminant().toUShort()
-     *
-     *     public fun toInt(): Int = kmDiscriminant()
-     *
-     *     public fun toUInt(): UInt = kmDiscriminant().toUInt()
-     *
-     *     public fun toLong(): Long = kmDiscriminant().toLong()
-     *
-     *     public fun toULong(): ULong = kmDiscriminant().toULong()
-     * }
-     * @serde(untagged)
-     * sealed class Number {
-     *     public data class Integer(public var value: Long) : Number()
-     *     public data class Float(public var value: Double) : Number()
-     *
-     *     public fun rustEquals(other: Number): Boolean = this == other
-     * }
-     * open class Row(public var label: Label, public var value: Number)
-     * fun example(): Result<Unit> {
-     *     val data = "label,value\ncelsius,22.2222\nfahrenheit,72\n"
-     *     var rdr = Reader.fromReader(data.encodeToByteArray().map { it.toUByte() })
-     *     var iter = rdr.deserialize()
-     *     // Read the first record.
-     *     when (val matchVal = iter.next()) {
-     *         null -> {
-     *             return Result.failure(From.from("expected at least two records but got none"))
-     *         }
-     *         else -> {
-     *             val result = matchVal
-     *             val record: Row = result.getOrElse { return Result.failure(it) }
-     *             check(record == Row(label = Label.Celsius, value = Number.Float(22.2222)))
-     *         }
-     *     }
-     *     // Read the second record.
-     *     return when (val matchVal1 = iter.next()) {
-     *         null -> {
-     *             Result.failure(From.from("expected at least two records but got only one"))
-     *         }
-     *         else -> {
-     *             val result1 = matchVal1
-     *             val record1: Row = result1.getOrElse { return Result.failure(it) }
-     *             check(record1 == Row(label = Label.Fahrenheit, value = Number.Integer(72)))
-     *             Result.success(Unit)
-     *         }
-     *     }
-     * }
-     * ```
-     */
-    public open fun <D> deserialize(): DeserializeRecordsIter<R, D> where D : DeserializeOwned = DeserializeRecordsIter.new(this)
-
-    /**
-     * Returns an owned iterator over deserialized records.
-     *
-     * Each item yielded by this iterator is a `Result<D, Error>`.
-     * Therefore, in order to access the record, callers must handle the
-     * possibility of error (typically with `tryBlock` or `?`).
-     *
-     * This is mostly useful when you want to return a CSV iterator or store
-     * it somewhere.
-     *
-     * If `hasHeaders` was enabled via a `ReaderBuilder` (which is the
-     * default), then this does not include the first record. Additionally,
-     * if `hasHeaders` is enabled, then deserializing into a struct will
-     * automatically align the values in each row to the fields of a struct
-     * based on the header row.
-     *
-     * For more detailed deserialization rules, see the documentation on the
-     * `deserialize` method.
-     *
-     * # Example
-     *
-     * ```kotlin
-     * import io.github.kotlinmania.rustlang.core.error.Error
-     *
-     * open class Row(
-     *     public var city: String,
-     *     public var country: String,
-     *     @serde(rename = "popcount")
-     *     public var population: ULong,
-     * )
-     * fun example(): Result<Unit> {
-     *     val data = "city,country,popcount\nBoston,United States,4628910\n"
-     *     val rdr = Reader.fromReader(data.encodeToByteArray().map { it.toUByte() })
-     *     var iter = rdr.intoDeserialize()
-     *     return when (val matchVal = iter.next()) {
-     *         null -> {
-     *             Result.failure(From.from("expected at least one record but got none"))
-     *         }
-     *         else -> {
-     *             val result = matchVal
-     *             val record: Row = result.getOrElse { return Result.failure(it) }
-     *             check(record == Row(city = "Boston".toString(), country = "United States".toString(), population = 4628910uL))
-     *             Result.success(Unit)
-     *         }
-     *     }
-     * }
-     * ```
-     */
-    public open fun <D> intoDeserialize(): DeserializeRecordsIntoIter<R, D> where D : DeserializeOwned = DeserializeRecordsIntoIter.new(this)
-
-    /**
-     * Returns a borrowed iterator over all records as strings.
-     *
-     * Each item yielded by this iterator is a `Result<StringRecord, Error>`.
-     * Therefore, in order to access the record, callers must handle the
-     * possibility of error (typically with `tryBlock` or `?`).
-     *
-     * If `hasHeaders` was enabled via a `ReaderBuilder` (which is the
-     * default), then this does not include the first record.
-     *
-     * # Example
-     *
-     * ```kotlin
-     * import csv.Reader
-     * import io.github.kotlinmania.rustlang.core.error.Error
-     *
-     * fun example(): Result<Unit> {
-     *     val data = "city,country,pop\nBoston,United States,4628910\n"
-     *     var rdr = Reader.fromReader(data.encodeToByteArray().map { it.toUByte() })
-     *     var iter = rdr.records()
-     *     return when (val matchVal = iter.next()) {
-     *         null -> {
-     *             Result.failure(From.from("expected at least one record but got none"))
-     *         }
-     *         else -> {
-     *             val result = matchVal
-     *             val record = result.getOrElse { return Result.failure(it) }
-     *             check(record == mutableListOf("Boston", "United States", "4628910"))
-     *             Result.success(Unit)
-     *         }
-     *     }
-     * }
-     * ```
-     */
-    public open fun records(): StringRecordsIter<R> = StringRecordsIter.new(this)
-
-    /**
-     * Returns an owned iterator over all records as strings.
-     *
-     * Each item yielded by this iterator is a `Result<StringRecord, Error>`.
-     * Therefore, in order to access the record, callers must handle the
-     * possibility of error (typically with `tryBlock` or `?`).
-     *
-     * This is mostly useful when you want to return a CSV iterator or store
-     * it somewhere.
-     *
-     * If `hasHeaders` was enabled via a `ReaderBuilder` (which is the
-     * default), then this does not include the first record.
-     *
-     * # Example
-     *
-     * ```kotlin
-     * import csv.Reader
-     * import io.github.kotlinmania.rustlang.core.error.Error
-     *
-     * fun example(): Result<Unit> {
-     *     val data = "city,country,pop\nBoston,United States,4628910\n"
-     *     val rdr = Reader.fromReader(data.encodeToByteArray().map { it.toUByte() })
-     *     var iter = rdr.intoRecords()
-     *     return when (val matchVal = iter.next()) {
-     *         null -> {
-     *             Result.failure(From.from("expected at least one record but got none"))
-     *         }
-     *         else -> {
-     *             val result = matchVal
-     *             val record = result.getOrElse { return Result.failure(it) }
-     *             check(record == mutableListOf("Boston", "United States", "4628910"))
-     *             Result.success(Unit)
-     *         }
-     *     }
-     * }
-     * ```
-     */
-    public open fun intoRecords(): StringRecordsIntoIter<R> = StringRecordsIntoIter.new(this)
-
-    /**
-     * Returns a borrowed iterator over all records as raw bytes.
-     *
-     * Each item yielded by this iterator is a `Result<ByteRecord, Error>`.
-     * Therefore, in order to access the record, callers must handle the
-     * possibility of error (typically with `tryBlock` or `?`).
-     *
-     * If `hasHeaders` was enabled via a `ReaderBuilder` (which is the
-     * default), then this does not include the first record.
-     *
-     * # Example
-     *
-     * ```kotlin
-     * import csv.Reader
-     * import io.github.kotlinmania.rustlang.core.error.Error
-     *
-     * fun example(): Result<Unit> {
-     *     val data = "city,country,pop\nBoston,United States,4628910\n"
-     *     var rdr = Reader.fromReader(data.encodeToByteArray().map { it.toUByte() })
-     *     var iter = rdr.byteRecords()
-     *     return when (val matchVal = iter.next()) {
-     *         null -> {
-     *             Result.failure(From.from("expected at least one record but got none"))
-     *         }
-     *         else -> {
-     *             val result = matchVal
-     *             val record = result.getOrElse { return Result.failure(it) }
-     *             check(record == mutableListOf("Boston", "United States", "4628910"))
-     *             Result.success(Unit)
-     *         }
-     *     }
-     * }
-     * ```
-     */
-    public open fun byteRecords(): ByteRecordsIter<R> = ByteRecordsIter.new(this)
-
-    /**
-     * Returns an owned iterator over all records as raw bytes.
-     *
-     * Each item yielded by this iterator is a `Result<ByteRecord, Error>`.
-     * Therefore, in order to access the record, callers must handle the
-     * possibility of error (typically with `tryBlock` or `?`).
-     *
-     * This is mostly useful when you want to return a CSV iterator or store
-     * it somewhere.
-     *
-     * If `hasHeaders` was enabled via a `ReaderBuilder` (which is the
-     * default), then this does not include the first record.
-     *
-     * # Example
-     *
-     * ```kotlin
-     * import csv.Reader
-     * import io.github.kotlinmania.rustlang.core.error.Error
-     *
-     * fun example(): Result<Unit> {
-     *     val data = "city,country,pop\nBoston,United States,4628910\n"
-     *     val rdr = Reader.fromReader(data.encodeToByteArray().map { it.toUByte() })
-     *     var iter = rdr.intoByteRecords()
-     *     return when (val matchVal = iter.next()) {
-     *         null -> {
-     *             Result.failure(From.from("expected at least one record but got none"))
-     *         }
-     *         else -> {
-     *             val result = matchVal
-     *             val record = result.getOrElse { return Result.failure(it) }
-     *             check(record == mutableListOf("Boston", "United States", "4628910"))
-     *             Result.success(Unit)
-     *         }
-     *     }
-     * }
-     * ```
-     */
-    public open fun intoByteRecords(): ByteRecordsIntoIter<R> = ByteRecordsIntoIter.new(this)
-
-    /**
-     * Returns a reference to the first row read by this parser.
-     *
-     * If no row has been read yet, then this will force parsing of the first
-     * row.
-     *
-     * If there was a problem parsing the row or if it wasn't valid UTF-8,
-     * then this returns an error.
-     *
-     * If the underlying reader emits EOF before any data, then this returns
-     * an empty record.
-     *
-     * Note that this method may be used regardless of whether `hasHeaders`
-     * was enabled (but it is enabled by default).
-     *
-     * # Example
-     *
-     * This example shows how to get the header row of CSV data. Notice that
-     * the header row does not appear as a record in the iterator!
-     *
-     * ```kotlin
-     * import csv.Reader
-     * import io.github.kotlinmania.rustlang.core.error.Error
-     *
-     * fun example(): Result<Unit> {
-     *     val data = "city,country,pop\nBoston,United States,4628910\n"
-     *     var rdr = Reader.fromReader(data.encodeToByteArray().map { it.toUByte() })
-     *     // We can read the headers before iterating.
-     *     run {
-     *         // `headers` borrows from the reader, so we put this in its
-     *         // own scope. That way, the borrow ends before we try iterating
-     *         // below. Alternatively, we could clone the headers.
-     *         val headers = rdr.headers().getOrElse { return Result.failure(it) }
-     *         check(headers == mutableListOf("city", "country", "pop"))
-     *     }
-     *     when (val matchVal = rdr.records().next()) {
-     *         null -> {
-     *             return Result.failure(From.from("expected at least one record but got none"))
-     *         }
-     *         else -> {
-     *             val result = matchVal
-     *             val record = result.getOrElse { return Result.failure(it) }
-     *             check(record == mutableListOf("Boston", "United States", "4628910"))
-     *         }
-     *     }
-     *     // We can also read the headers after iterating.
-     *     val headers1 = rdr.headers().getOrElse { return Result.failure(it) }
-     *     check(headers1 == mutableListOf("city", "country", "pop"))
-     *     return Result.success(Unit)
-     * }
-     * ```
-     */
-    public open fun headers(): Result<StringRecord> {
-        if (this.state.headers == null) {
-            val record = ByteRecord.new()
-            when (val tryResult = this.readByteRecordImpl(record)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err(tryResult.errValue()) }
-            this.setHeadersImpl(RustResult.Err(record))
-        }
-        val headers = this.state.headers!!
-        return run {
-            val matchVal = headers.stringRecord
-            when (matchVal) { is RustResult.Ok<*, *> -> {
-                val record1 = matchVal.okValue()
-                RustResult.Ok(record1)
-            }; is RustResult.Err<*, *> -> {
-                val err = matchVal.errValue()
-                RustResult.Err(Error.new(ErrorKind.Utf8(pos = headers.byteRecord.position(), err = err.clone())))
-            } }
-        }
-    }
-
-    /**
-     * Returns a reference to the first row read by this parser as raw bytes.
-     *
-     * If no row has been read yet, then this will force parsing of the first
-     * row.
-     *
-     * If there was a problem parsing the row then this returns an error.
-     *
-     * If the underlying reader emits EOF before any data, then this returns
-     * an empty record.
-     *
-     * Note that this method may be used regardless of whether `hasHeaders`
-     * was enabled (but it is enabled by default).
-     *
-     * # Example
-     *
-     * This example shows how to get the header row of CSV data. Notice that
-     * the header row does not appear as a record in the iterator!
-     *
-     * ```kotlin
-     * import csv.Reader
-     * import io.github.kotlinmania.rustlang.core.error.Error
-     *
-     * fun example(): Result<Unit> {
-     *     val data = "city,country,pop\nBoston,United States,4628910\n"
-     *     var rdr = Reader.fromReader(data.encodeToByteArray().map { it.toUByte() })
-     *     // We can read the headers before iterating.
-     *     run {
-     *         // `headers` borrows from the reader, so we put this in its
-     *         // own scope. That way, the borrow ends before we try iterating
-     *         // below. Alternatively, we could clone the headers.
-     *         val headers = rdr.byteHeaders().getOrElse { return Result.failure(it) }
-     *         check(headers == mutableListOf("city", "country", "pop"))
-     *     }
-     *     when (val matchVal = rdr.byteRecords().next()) {
-     *         null -> {
-     *             return Result.failure(From.from("expected at least one record but got none"))
-     *         }
-     *         else -> {
-     *             val result = matchVal
-     *             val record = result.getOrElse { return Result.failure(it) }
-     *             check(record == mutableListOf("Boston", "United States", "4628910"))
-     *         }
-     *     }
-     *     // We can also read the headers after iterating.
-     *     val headers1 = rdr.byteHeaders().getOrElse { return Result.failure(it) }
-     *     check(headers1 == mutableListOf("city", "country", "pop"))
-     *     return Result.success(Unit)
-     * }
-     * ```
-     */
-    public open fun byteHeaders(): Result<ByteRecord> {
-        if (this.state.headers == null) {
-            val record = ByteRecord.new()
-            when (val tryResult = this.readByteRecordImpl(record)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<ByteRecord, Error>(tryResult.errValue()) }
-            this.setHeadersImpl(RustResult.Err<ByteRecord, Error>(record))
-        }
-        return RustResult.Ok<ByteRecord, Error>(this.state.headers!!.byteRecord)
-    }
-
-    /**
-     * Set the headers of this CSV parser manually.
-     *
-     * This overrides any other setting (including `setByteHeaders`). Any
-     * automatic detection of headers is disabled. This may be called at any
-     * time.
-     *
-     * # Example
-     *
-     * ```kotlin
-     * import csv.Reader
-     * import csv.StringRecord
-     * import io.github.kotlinmania.rustlang.core.error.Error
-     *
-     * fun example(): Result<Unit> {
-     *     val data = "city,country,pop\nBoston,United States,4628910\n"
-     *     var rdr = Reader.fromReader(data.encodeToByteArray().map { it.toUByte() })
-     *     check(rdr.headers().getOrElse { return Result.failure(it) } == mutableListOf("city", "country", "pop"))
-     *     rdr.setHeaders(StringRecord.from(mutableListOf("a", "b", "c")))
-     *     check(rdr.headers().getOrElse { return Result.failure(it) } == mutableListOf("a", "b", "c"))
-     *     return Result.success(Unit)
-     * }
-     * ```
-     */
-    public open fun setHeaders(headers: StringRecord) {
-        this.setHeadersImpl(RustResult.Ok(headers))
-    }
-
-    /**
-     * Set the headers of this CSV parser manually as raw bytes.
-     *
-     * This overrides any other setting (including `setHeaders`). Any
-     * automatic detection of headers is disabled. This may be called at any
-     * time.
-     *
-     * # Example
-     *
-     * ```kotlin
-     * import csv.ByteRecord
-     * import csv.Reader
-     * import io.github.kotlinmania.rustlang.core.error.Error
-     *
-     * fun example(): Result<Unit> {
-     *     val data = "city,country,pop\nBoston,United States,4628910\n"
-     *     var rdr = Reader.fromReader(data.encodeToByteArray().map { it.toUByte() })
-     *     check(rdr.byteHeaders().getOrElse { return Result.failure(it) } == mutableListOf("city", "country", "pop"))
-     *     rdr.setByteHeaders(ByteRecord.from(mutableListOf("a", "b", "c")))
-     *     check(rdr.byteHeaders().getOrElse { return Result.failure(it) } == mutableListOf("a", "b", "c"))
-     *     return Result.success(Unit)
-     * }
-     * ```
-     */
-    public open fun setByteHeaders(headers: ByteRecord) {
-        this.setHeadersImpl(RustResult.Err(headers))
-    }
-
-    public open fun setHeadersImpl(headers: RustResult<StringRecord, ByteRecord>) {
-        // If we have string headers, then get byte headers. But if we have
-        // byte headers, then get the string headers (or a UTF-8 error).
-        var (strHeaders1, byteHeaders) =
-            when (headers) { is RustResult.Ok<*, *> -> {
-                val string = headers.okValue()
-                val bytes = string.clone().intoByteRecord()
-                Pair(RustResult.Ok(string), bytes)
-            }; is RustResult.Err<*, *> -> {
-                val bytes1 = headers.errValue()
-                run {
-                    val matchVal = StringRecord.fromByteRecord(bytes1.clone())
-                    when (matchVal) { is RustResult.Ok<*, *> -> {
-                        val strHeaders = matchVal.okValue()
-                        Pair(RustResult.Ok(strHeaders), bytes1)
-                    }; is RustResult.Err<*, *> -> {
-                        val err = matchVal.errValue()
-                        Pair(RustResult.Err(err.utf8Error().clone()), bytes1)
-                    } }
-                }
-            } }
-        if (this.state.trim.shouldTrimHeaders()) {
-            when (val matchVal1 = strHeaders1.asMut()) {
-                is RustResult.Ok<*, *> -> {
-                    val strHeaders2 = matchVal1.okValue()
-                    strHeaders2.trim()
-                }
-                else -> {}
-            }
-            byteHeaders.trim()
-        }
-        this.state.headers = Headers(byteRecord = byteHeaders, stringRecord = strHeaders1)
-    }
-
-    /**
-     * Read a single row into the given record. Returns false when no more
-     * records could be read.
-     *
-     * If `hasHeaders` was enabled via a `ReaderBuilder` (which is the
-     * default), then this will never read the first record.
-     *
-     * This method is useful when you want to read records as fast as
-     * as possible. It's less ergonomic than an iterator, but it permits the
-     * caller to reuse the `StringRecord` allocation, which usually results
-     * in higher throughput.
-     *
-     * Records read via this method are guaranteed to have a position set
-     * on them, even if the reader is at EOF or if an error is returned.
-     *
-     * # Example
-     *
-     * ```kotlin
-     * import csv.Reader
-     * import csv.StringRecord
-     * import io.github.kotlinmania.rustlang.core.error.Error
-     *
-     * fun example(): Result<Unit> {
-     *     val data = "city,country,pop\nBoston,United States,4628910\n"
-     *     var rdr = Reader.fromReader(data.encodeToByteArray().map { it.toUByte() })
-     *     var record = StringRecord.new()
-     *     return if (rdr.readRecord(record).getOrElse { return Result.failure(it) }) {
-     *         check(record == mutableListOf("Boston", "United States", "4628910"))
-     *         Result.success(Unit)
-     *     } else {
-     *         Result.failure(From.from("expected at least one record but got none"))
-     *     }
-     * }
-     * ```
-     */
-    public open fun readRecord(record: StringRecord): Result<Boolean> {
-        val result = record.read(this)
-        // We need to trim again because trimming string records includes
-        // Unicode whitespace. (ByteRecord trimming only includes ASCII
-        // whitespace.)
-        if (this.state.trim.shouldTrimFields()) {
-            record.trim()
-        }
-        return result
-    }
-
-    /**
-     * Read a single row into the given byte record. Returns false when no
-     * more records could be read.
-     *
-     * If `hasHeaders` was enabled via a `ReaderBuilder` (which is the
-     * default), then this will never read the first record.
-     *
-     * This method is useful when you want to read records as fast as
-     * as possible. It's less ergonomic than an iterator, but it permits the
-     * caller to reuse the `ByteRecord` allocation, which usually results
-     * in higher throughput.
-     *
-     * Records read via this method are guaranteed to have a position set
-     * on them, even if the reader is at EOF or if an error is returned.
-     *
-     * # Example
-     *
-     * ```kotlin
-     * import csv.ByteRecord
-     * import csv.Reader
-     * import io.github.kotlinmania.rustlang.core.error.Error
-     *
-     * fun example(): Result<Unit> {
-     *     val data = "city,country,pop\nBoston,United States,4628910\n"
-     *     var rdr = Reader.fromReader(data.encodeToByteArray().map { it.toUByte() })
-     *     var record = ByteRecord.new()
-     *     return if (rdr.readByteRecord(record).getOrElse { return Result.failure(it) }) {
-     *         check(record == mutableListOf("Boston", "United States", "4628910"))
-     *         Result.success(Unit)
-     *     } else {
-     *         Result.failure(From.from("expected at least one record but got none"))
-     *     }
-     * }
-     * ```
-     */
-    public open fun readByteRecord(record: ByteRecord): Result<Boolean> {
-        if (!this.state.seeked && !this.state.hasHeaders && !this.state.first) {
-            // If the caller indicated "no headers" and we haven't yielded the
-            // first record yet, then we should yield our header row if we have
-            // one.
-            when (val matchVal = this.state.headers) {
-                null -> {}
-                else -> {
-                    val headers = matchVal
-                    this.state.first = true
-                    record.cloneFrom(headers.byteRecord)
-                    if (this.state.trim.shouldTrimFields()) {
-                        record.trim()
-                    }
-                    return RustResult.Ok<Boolean, Error>(!record.isEmpty())
-                }
-            }
-        }
-        val ok = when (val tryResult = this.readByteRecordImpl(record)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<Boolean, Error>(tryResult.errValue()) }
-        this.state.first = true
-        if (!this.state.seeked && this.state.headers == null) {
-            this.setHeadersImpl(RustResult.Err<Boolean, Error>(record.clone()))
-            // If the end user indicated that we have headers, then we should
-            // never return the first row. Instead, we should attempt to
-            // read and return the next one.
-            if (this.state.hasHeaders) {
-                val result = this.readByteRecordImpl(record)
-                if (this.state.trim.shouldTrimFields()) {
-                    record.trim()
-                }
-                return result
-            }
-        }
-        if (this.state.trim.shouldTrimFields()) {
-            record.trim()
-        }
-        return RustResult.Ok<Boolean, Error>(ok)
-    }
-
-    /**
-     * Read a byte record from the underlying CSV reader, without accounting
-     * for headers.
-     */
-    public open fun readByteRecordImpl(record: ByteRecord): Result<Boolean> {
-        record.clear()
-        record.setPosition(this.state.curPos.clone())
-        if (this.state.eof != ReaderEofState.NotEof) {
-            return RustResult.Ok<Boolean, Error>(false)
-        }
-        var (outlen, endlen) = Pair(0, 0)
-        while (true) {
-            val (res, nin, nout, nend) = run {
-                val inputRes = this.rdr.fillBuf()
-                if (inputRes.isErr()) {
-                    this.state.eof = ReaderEofState.IOError
-                }
-                val input = when (val tryResult = inputRes) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<Boolean, Error>(tryResult.errValue()) }
-                val (fields, ends) = record.asParts()
-                this.core.readRecord(input, fields[outlen until fields.size], ends[endlen until ends.size])
-            }
-            this.rdr.consume(nin)
-            val byte = this.state.curPos.byte()
-            this.state.curPos.setByte(byte + nin.toULong()).setLine(this.core.line())
-            outlen += nout
-            endlen += nend
-            when (res) {
-                InputEmpty -> { continue }
-                OutputFull -> {
-                    record.expandFields()
-                    continue
-                }
-                OutputEndsFull -> {
-                    record.expandEnds()
-                    continue
-                }
-                Record -> {
-                    record.setLen(endlen)
-                    when (val tryResult = this.state.addRecord(record)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<Boolean, Error>(tryResult.errValue()) }
-                    return RustResult.Ok<Boolean, Error>(true)
-                }
-                End -> {
-                    this.state.eof = ReaderEofState.Eof
-                    return RustResult.Ok<Boolean, Error>(false)
-                }
-            }
-        }
-    }
-
-    /**
-     * Return the current position of this CSV reader.
-     *
-     * The byte offset in the position returned can be used to `seek` this
-     * reader. In particular, seeking to a position returned here on the same
-     * data will result in parsing the same subsequent record.
-     *
-     * # Example: reading the position
-     *
-     * ```kotlin
-     * import csv.Position
-     * import csv.Reader
-     * import io.github.kotlinmania.rustlang.core.error.Error
-     * import std.io
-     *
-     * fun example(): Result<Unit> {
-     *     val data = "city,country,popcount\nBoston,United States,4628910\nConcord,United States,42695\n"
-     *     val rdr = Reader.fromReader(io.Cursor.new(data))
-     *     var iter = rdr.intoRecords()
-     *     var pos = Position.new()
-     *     while (true) {
-     *         // Read the position immediately before each record.
-     *         val nextPos = iter.reader().position()
-     *         if (iter.next() == null) {
-     *             break
-     *         }
-     *         pos = nextPos
-     *     }
-     *     // `pos` should now be the position immediately before the last
-     *     // record.
-     *     check(pos.byte() == 51)
-     *     check(pos.line() == 3)
-     *     check(pos.record() == 2)
-     *     return Result.success(Unit)
-     * }
-     * ```
-     */
-    public open fun position(): Position = this.state.curPos
-
-    /**
-     * Returns true if and only if this reader has been exhausted.
-     *
-     * When this returns true, no more records can be read from this reader
-     * (unless it has been seeked to another position).
-     *
-     * # Example
-     *
-     * ```kotlin
-     * import csv.Position
-     * import csv.Reader
-     * import io.github.kotlinmania.rustlang.core.error.Error
-     * import std.io
-     *
-     * fun example(): Result<Unit> {
-     *     val data = "city,country,popcount\nBoston,United States,4628910\nConcord,United States,42695\n"
-     *     var rdr = Reader.fromReader(io.Cursor.new(data))
-     *     check(!rdr.isDone())
-     *     for (result in rdr.records()) {
-     *         result.getOrElse { return Result.failure(it) }
-     *     }
-     *     check(rdr.isDone())
-     *     return Result.success(Unit)
-     * }
-     * ```
-     */
-    public open fun isDone(): Boolean = this.state.eof != ReaderEofState.NotEof
-
-    /**
-     * Returns true if and only if this reader has been configured to
-     * interpret the first record as a header record.
-     */
-    public open fun hasHeaders(): Boolean = this.state.hasHeaders
-
-    /**
-     * Returns a reference to the underlying reader.
-     */
-    public open fun getRef(): R = this.rdr.getRef()
-
-    /**
-     * Returns a mutable reference to the underlying reader.
-     */
-    public open fun getMut(): R = this.rdr.getMut()
-
-    /**
-     * Unwraps this CSV reader, returning the underlying reader.
-     *
-     * Note that any leftover data inside this reader's internal buffer is
-     * lost.
-     */
-    public open fun intoInner(): R = this.rdr.intoInner()
-
-    /**
-     * Seeks the underlying reader to the position given.
-     *
-     * This comes with a few caveats:
-     *
-     * * Any internal buffer associated with this reader is cleared.
-     * * If the given position does not correspond to a position immediately
-     *   before the start of a record, then the behavior of this reader is
-     *   unspecified.
-     * * Any special logic that skips the first record in the CSV reader
-     *   when reading or iterating over records is disabled.
-     *
-     * If the given position has a byte offset equivalent to the current
-     * position, then no seeking is performed.
-     *
-     * If the header row has not already been read, then this will attempt
-     * to read the header row before seeking. Therefore, it is possible that
-     * this returns an error associated with reading CSV data.
-     *
-     * Note that seeking is performed based only on the byte offset in the
-     * given position. Namely, the record or line numbers in the position may
-     * be incorrect, but this will cause any future position generated by
-     * this CSV reader to be similarly incorrect.
-     *
-     * # Example: seek to parse a record twice
-     *
-     * ```kotlin
-     * import csv.Position
-     * import csv.Reader
-     * import io.github.kotlinmania.rustlang.core.error.Error
-     * import std.io
-     *
-     * fun example(): Result<Unit> {
-     *     val data = "city,country,popcount\nBoston,United States,4628910\nConcord,United States,42695\n"
-     *     val rdr = Reader.fromReader(io.Cursor.new(data))
-     *     var iter = rdr.intoRecords()
-     *     var pos = Position.new()
-     *     while (true) {
-     *         // Read the position immediately before each record.
-     *         val nextPos = iter.reader().position()
-     *         if (iter.next() == null) {
-     *             break
-     *         }
-     *         pos = nextPos
-     *     }
-     *     // Now seek the reader back to `pos`. This will let us read the
-     *     // last record again.
-     *     iter.readerMut().seek(pos).getOrElse { return Result.failure(it) }
-     *     var iter1 = iter.intoReader().intoRecords()
-     *     return when (val matchVal = iter1.next()) {
-     *         null -> {
-     *             Result.failure(From.from("expected at least one record but got none"))
-     *         }
-     *         else -> {
-     *             val result = matchVal
-     *             val record = result.getOrElse { return Result.failure(it) }
-     *             check(record == mutableListOf("Concord", "United States", "42695"))
-     *             Result.success(Unit)
-     *         }
-     *     }
-     * }
-     * ```
-     */
-    public open fun seek(pos: Position): Result<Unit> {
-        when (val tryResult = this.byteHeaders()) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<Unit, Error>(tryResult.errValue()) }
-        this.state.seeked = true
-        if (pos.byte() == this.state.curPos.byte()) {
-            return RustResult.Ok<Unit, Error>(Unit)
-        }
-        when (val tryResult = this.rdr.seek(SeekFrom.Start(pos.byte()))) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<Unit, Error>(tryResult.errValue()) }
-        this.core.reset()
-        this.core.setLine(pos.line())
-        this.state.curPos = pos
-        this.state.eof = ReaderEofState.NotEof
-        return RustResult.Ok<Unit, Error>(Unit)
-    }
-
-    /**
-     * This is like `seek`, but provides direct control over how the seeking
-     * operation is performed via `io.SeekFrom`.
-     *
-     * The `pos` position given *should* correspond the position indicated
-     * by `seekFrom`, but there is no requirement. If the `pos` position
-     * given is incorrect, then the position information returned by this
-     * reader will be similarly incorrect.
-     *
-     * If the header row has not already been read, then this will attempt
-     * to read the header row before seeking. Therefore, it is possible that
-     * this returns an error associated with reading CSV data.
-     *
-     * Unlike `seek`, this will always cause an actual seek to be performed.
-     */
-    public open fun seekRaw(seekFrom: SeekFrom, pos: Position): Result<Unit> {
-        when (val tryResult = this.byteHeaders()) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<Unit, Error>(tryResult.errValue()) }
-        this.state.seeked = true
-        when (val tryResult = this.rdr.seek(seekFrom)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<Unit, Error>(tryResult.errValue()) }
-        this.core.reset()
-        this.core.setLine(pos.line())
-        this.state.curPos = pos
-        this.state.eof = ReaderEofState.NotEof
-        return RustResult.Ok<Unit, Error>(Unit)
-    }
-
     public companion object {
         /**
          * Create a new CSV reader given a builder and a source of underlying
          * bytes.
          */
-        public fun <R> new(builder: ReaderBuilder, rdr: R): Reader<R> = Reader(core = builder.builder.build(), rdr = BufReader.withCapacity(builder.capacity, rdr), state = ReaderState(headers = null, hasHeaders = builder.hasHeaders, flexible = builder.flexible, trim = builder.trim, firstFieldCount = null, curPos = Position.new(), first = false, seeked = false, eof = ReaderEofState.NotEof))
+        public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> new(builder: ReaderBuilder, rdr: R): Reader<R> = Reader(core = builder.builder.build(), rdr = BufReader.withCapacity(builder.capacity, rdr), state = ReaderState(headers = null, hasHeaders = builder.hasHeaders, flexible = builder.flexible, trim = builder.trim, firstFieldCount = null, curPos = Position.new(), first = false, seeked = false, eof = ReaderEofState.NotEof))
 
         /**
          * Create a new CSV parser with a default configuration for the given
@@ -1663,19 +749,21 @@ public open class Reader<R>(
          * ```kotlin
          * import csv.Reader
          * import io.github.kotlinmania.rustlang.core.error.Error
+         * import io.github.kotlinmania.rustlang.core.result.Result
          *
-         * fun example(): Result<Unit> {
+         * fun example(): Result<Unit, Error> {
          *     val data = "city,country,pop\nBoston,United States,4628910\nConcord,United States,42695\n"
          *     var rdr = Reader.fromReader(data.encodeToByteArray().map { it.toUByte() })
          *     for (result in rdr.records()) {
-         *         val record = result.getOrElse { return Result.failure(it) }
+         *         val record = when (val tryResult = result) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
          *         println("$record")
          *     }
-         *     return Result.success(Unit)
+         *     return Result.Ok<Unit, Error>(Unit)
          * }
+         * return Result.Ok(Unit)
          * ```
          */
-        public fun <R> fromReader(rdr: R): Reader<R> = ReaderBuilder.new().fromReader(rdr)
+        public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> fromReader(rdr: R): Reader<R> = ReaderBuilder.new().fromReader(rdr)
     }
 }
 
@@ -1741,12 +829,12 @@ public open class ReaderState(
                 else -> {
                     val expected = matchVal
                     if (record.len().toULong() != expected) {
-                        return RustResult.Err<Unit, Error>(Error.new(ErrorKind.UnequalLengths(pos = record.position(), expectedLen = expected, len = record.len().toULong())))
+                        return RustResult.Err(Error.new(ErrorKind.UnequalLengths(pos = record.position(), expectedLen = expected, len = record.len().toULong())))
                     }
                 }
             }
         }
-        return RustResult.Ok<Unit, Error>(Unit)
+        return RustResult.Ok(Unit)
     }
 
     public companion object
@@ -1835,18 +923,1018 @@ public open class Headers internal constructor(
  * ```kotlin
  * import csv.Reader
  * import io.github.kotlinmania.rustlang.core.error.Error
+ * import io.github.kotlinmania.rustlang.core.result.Result
  *
- * fun example(): Result<Unit> {
- *     var rdr = Reader.fromPath("foo.csv").getOrElse { return Result.failure(it) }
+ * fun example(): Result<Unit, Error> {
+ *     var rdr = when (val tryResult = Reader.fromPath("foo.csv")) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
  *     for (result in rdr.records()) {
- *         val record = result.getOrElse { return Result.failure(it) }
+ *         val record = when (val tryResult = result) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
  *         println("$record")
  *     }
- *     return Result.success(Unit)
+ *     return Result.Ok<Unit, Error>(Unit)
  * }
+ * return Result.Ok(Unit)
  * ```
  */
 public fun Reader.Companion.fromPath(path: Path): Result<Reader<File>> = ReaderBuilder.new().fromPath(path)
+
+/**
+ * Returns a borrowed iterator over deserialized records.
+ *
+ * Each item yielded by this iterator is a `Result<D, Error>`.
+ * Therefore, in order to access the record, callers must handle the
+ * possibility of error (typically with `tryBlock` or `?`).
+ *
+ * If `hasHeaders` was enabled via a `ReaderBuilder` (which is the
+ * default), then this does not include the first record. Additionally,
+ * if `hasHeaders` is enabled, then deserializing into a struct will
+ * automatically align the values in each row to the fields of a struct
+ * based on the header row.
+ *
+ * # Example
+ *
+ * This shows how to deserialize CSV data into normal Rust structs. The
+ * fields of the header row are used to match up the values in each row
+ * to the fields of the struct.
+ *
+ * ```kotlin
+ * import csv.Reader
+ * import io.github.kotlinmania.rustlang.alloc.string.RustAllocString
+ * import io.github.kotlinmania.rustlang.core.error.Error
+ * import io.github.kotlinmania.rustlang.core.result.Result
+ *
+ * open class Row(
+ *     public var city: RustAllocString,
+ *     public var country: RustAllocString,
+ *     @serde(rename = "popcount")
+ *     public var population: ULong,
+ * )
+ * fun example(): Result<Unit, Error> {
+ *     val data = "city,country,popcount\nBoston,United States,4628910\n"
+ *     var rdr = Reader.fromReader(data.encodeToByteArray().map { it.toUByte() })
+ *     var iter = rdr.deserialize()
+ *     return when (val matchVal = iter.next()) {
+ *         null -> {
+ *             Result.Err<Unit, Error>(From.from("expected at least one record but got none"))
+ *         }
+ *         else -> {
+ *             val result = matchVal
+ *             val record: Row = when (val tryResult = result) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+ *             check(record == Row(city = RustAllocString.from("Boston"), country = RustAllocString.from("United States"), population = 4628910uL))
+ *             Result.Ok<Unit, Error>(Unit)
+ *         }
+ *     }
+ * }
+ * return Result.Ok(Unit)
+ * ```
+ *
+ * # Rules
+ *
+ * For the most part, any Rust type that maps straight-forwardly to a CSV
+ * record is supported. This includes maps, structs, tuples and tuple
+ * structs. Other Rust types, such as `Vec`s, arrays, and enums have
+ * a more complicated story. In general, when working with CSV data, one
+ * should avoid *nested sequences* as much as possible.
+ *
+ * Maps, structs, tuples and tuple structs map to CSV records in a simple
+ * way. Tuples and tuple structs decode their fields in the order that
+ * they are defined. Structs will do the same only if `hasHeaders` has
+ * been disabled using [`ReaderBuilder`](struct.ReaderBuilder.html),
+ * otherwise, structs and maps are deserialized based on the fields
+ * defined in the header row. (If there is no header row, then
+ * deserializing into a map will result in an error.)
+ *
+ * Nested sequences are supported in a limited capacity. Namely, they
+ * are flattened. As a result, it's often useful to use a `Vec` to capture
+ * a "tail" of fields in a record:
+ *
+ * ```kotlin
+ * import csv.ReaderBuilder
+ * import io.github.kotlinmania.rustlang.alloc.string.RustAllocString
+ * import io.github.kotlinmania.rustlang.core.error.Error
+ * import io.github.kotlinmania.rustlang.core.result.Result
+ *
+ * open class Row(public var label: RustAllocString, public var values: Vec<Int, Global>)
+ * fun example(): Result<Unit, Error> {
+ *     val data = "foo,1,2,3"
+ *     var rdr = ReaderBuilder.new().hasHeaders(false).fromReader(data.encodeToByteArray().map { it.toUByte() })
+ *     var iter = rdr.deserialize()
+ *     return when (val matchVal = iter.next()) {
+ *         null -> {
+ *             Result.Err<Unit, Error>(From.from("expected at least one record but got none"))
+ *         }
+ *         else -> {
+ *             val result = matchVal
+ *             val record: Row = when (val tryResult = result) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+ *             check(record == Row(label = RustAllocString.from("foo"), values = Vec.from(listOf(1, 2, 3))))
+ *             Result.Ok<Unit, Error>(Unit)
+ *         }
+ *     }
+ * }
+ * return Result.Ok(Unit)
+ * ```
+ *
+ * In the above example, adding another field to the `Row` struct after
+ * the `values` field will result in a deserialization error. This is
+ * because the deserializer doesn't know when to stop reading fields
+ * into the `values` vector, so it will consume the rest of the fields in
+ * the record leaving none left over for the additional field.
+ *
+ * Finally, simple enums in Rust can be deserialized as well. Namely,
+ * enums must either be variants with no arguments or variants with a
+ * single argument. Variants with no arguments are deserialized based on
+ * which variant name the field matches. Variants with a single argument
+ * are deserialized based on which variant can store the data. The latter
+ * is only supported when using "untagged" enum deserialization. The
+ * following example shows both forms in action:
+ *
+ * ```kotlin
+ * import csv.Reader
+ * import io.github.kotlinmania.rustlang.core.error.Error
+ * import io.github.kotlinmania.rustlang.core.result.Result
+ *
+ * @serde(renameAll = "lowercase")
+ * sealed class Label {
+ *     public data object Celsius : Label()
+ *     public data object Fahrenheit : Label()
+ *
+ *     public fun rustEquals(other: Label): Boolean = this == other
+ *
+ *     private fun kmDiscriminant(): Int =
+ *         when (this) {
+ *         Celsius -> 0
+ *         Fahrenheit -> 1
+ *         }
+ *
+ *     public fun toByte(): Byte = kmDiscriminant().toByte()
+ *
+ *     public fun toUByte(): UByte = kmDiscriminant().toUByte()
+ *
+ *     public fun toShort(): Short = kmDiscriminant().toShort()
+ *
+ *     public fun toUShort(): UShort = kmDiscriminant().toUShort()
+ *
+ *     public fun toInt(): Int = kmDiscriminant()
+ *
+ *     public fun toUInt(): UInt = kmDiscriminant().toUInt()
+ *
+ *     public fun toLong(): Long = kmDiscriminant().toLong()
+ *
+ *     public fun toULong(): ULong = kmDiscriminant().toULong()
+ * }
+ * @serde(untagged)
+ * sealed class Number {
+ *     public data class Integer(public var value: Long) : Number()
+ *     public data class Float(public var value: Double) : Number()
+ *
+ *     public fun rustEquals(other: Number): Boolean = this == other
+ * }
+ * open class Row(public var label: Label, public var value: Number)
+ * fun example(): Result<Unit, Error> {
+ *     val data = "label,value\ncelsius,22.2222\nfahrenheit,72\n"
+ *     var rdr = Reader.fromReader(data.encodeToByteArray().map { it.toUByte() })
+ *     var iter = rdr.deserialize()
+ *     // Read the first record.
+ *     when (val matchVal = iter.next()) {
+ *         null -> {
+ *             return Result.Err<Unit, Error>(From.from("expected at least two records but got none"))
+ *         }
+ *         else -> {
+ *             val result = matchVal
+ *             val record: Row = when (val tryResult = result) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+ *             check(record == Row(label = Label.Celsius, value = Number.Float(22.2222)))
+ *         }
+ *     }
+ *     // Read the second record.
+ *     return when (val matchVal1 = iter.next()) {
+ *         null -> {
+ *             Result.Err<Unit, Error>(From.from("expected at least two records but got only one"))
+ *         }
+ *         else -> {
+ *             val result1 = matchVal1
+ *             val record1: Row = when (val tryResult = result1) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+ *             check(record1 == Row(label = Label.Fahrenheit, value = Number.Integer(72L)))
+ *             Result.Ok<Unit, Error>(Unit)
+ *         }
+ *     }
+ * }
+ * return Result.Ok(Unit)
+ * ```
+ */
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>, D> Reader<R>.deserialize(): DeserializeRecordsIter<R, D> where D : DeserializeOwned = DeserializeRecordsIter.new(this)
+
+/**
+ * Returns an owned iterator over deserialized records.
+ *
+ * Each item yielded by this iterator is a `Result<D, Error>`.
+ * Therefore, in order to access the record, callers must handle the
+ * possibility of error (typically with `tryBlock` or `?`).
+ *
+ * This is mostly useful when you want to return a CSV iterator or store
+ * it somewhere.
+ *
+ * If `hasHeaders` was enabled via a `ReaderBuilder` (which is the
+ * default), then this does not include the first record. Additionally,
+ * if `hasHeaders` is enabled, then deserializing into a struct will
+ * automatically align the values in each row to the fields of a struct
+ * based on the header row.
+ *
+ * For more detailed deserialization rules, see the documentation on the
+ * `deserialize` method.
+ *
+ * # Example
+ *
+ * ```kotlin
+ * import csv.Reader
+ * import io.github.kotlinmania.rustlang.alloc.string.RustAllocString
+ * import io.github.kotlinmania.rustlang.core.error.Error
+ * import io.github.kotlinmania.rustlang.core.result.Result
+ *
+ * open class Row(
+ *     public var city: RustAllocString,
+ *     public var country: RustAllocString,
+ *     @serde(rename = "popcount")
+ *     public var population: ULong,
+ * )
+ * fun example(): Result<Unit, Error> {
+ *     val data = "city,country,popcount\nBoston,United States,4628910\n"
+ *     val rdr = Reader.fromReader(data.encodeToByteArray().map { it.toUByte() })
+ *     var iter = rdr.intoDeserialize()
+ *     return when (val matchVal = iter.next()) {
+ *         null -> {
+ *             Result.Err<Unit, Error>(From.from("expected at least one record but got none"))
+ *         }
+ *         else -> {
+ *             val result = matchVal
+ *             val record: Row = when (val tryResult = result) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+ *             check(record == Row(city = RustAllocString.from("Boston"), country = RustAllocString.from("United States"), population = 4628910uL))
+ *             Result.Ok<Unit, Error>(Unit)
+ *         }
+ *     }
+ * }
+ * return Result.Ok(Unit)
+ * ```
+ */
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>, D> Reader<R>.intoDeserialize(): DeserializeRecordsIntoIter<R, D> where D : DeserializeOwned = DeserializeRecordsIntoIter.new(this)
+
+/**
+ * Returns a borrowed iterator over all records as strings.
+ *
+ * Each item yielded by this iterator is a `Result<StringRecord, Error>`.
+ * Therefore, in order to access the record, callers must handle the
+ * possibility of error (typically with `tryBlock` or `?`).
+ *
+ * If `hasHeaders` was enabled via a `ReaderBuilder` (which is the
+ * default), then this does not include the first record.
+ *
+ * # Example
+ *
+ * ```kotlin
+ * import csv.Reader
+ * import io.github.kotlinmania.rustlang.core.error.Error
+ * import io.github.kotlinmania.rustlang.core.result.Result
+ *
+ * fun example(): Result<Unit, Error> {
+ *     val data = "city,country,pop\nBoston,United States,4628910\n"
+ *     var rdr = Reader.fromReader(data.encodeToByteArray().map { it.toUByte() })
+ *     var iter = rdr.records()
+ *     return when (val matchVal = iter.next()) {
+ *         null -> {
+ *             Result.Err<Unit, Error>(From.from("expected at least one record but got none"))
+ *         }
+ *         else -> {
+ *             val result = matchVal
+ *             val record = when (val tryResult = result) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+ *             check(record == Vec.from(listOf("Boston", "United States", "4628910")))
+ *             Result.Ok<Unit, Error>(Unit)
+ *         }
+ *     }
+ * }
+ * return Result.Ok(Unit)
+ * ```
+ */
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> Reader<R>.records(): StringRecordsIter<R> = StringRecordsIter.new(this)
+
+/**
+ * Returns an owned iterator over all records as strings.
+ *
+ * Each item yielded by this iterator is a `Result<StringRecord, Error>`.
+ * Therefore, in order to access the record, callers must handle the
+ * possibility of error (typically with `tryBlock` or `?`).
+ *
+ * This is mostly useful when you want to return a CSV iterator or store
+ * it somewhere.
+ *
+ * If `hasHeaders` was enabled via a `ReaderBuilder` (which is the
+ * default), then this does not include the first record.
+ *
+ * # Example
+ *
+ * ```kotlin
+ * import csv.Reader
+ * import io.github.kotlinmania.rustlang.core.error.Error
+ * import io.github.kotlinmania.rustlang.core.result.Result
+ *
+ * fun example(): Result<Unit, Error> {
+ *     val data = "city,country,pop\nBoston,United States,4628910\n"
+ *     val rdr = Reader.fromReader(data.encodeToByteArray().map { it.toUByte() })
+ *     var iter = rdr.intoRecords()
+ *     return when (val matchVal = iter.next()) {
+ *         null -> {
+ *             Result.Err<Unit, Error>(From.from("expected at least one record but got none"))
+ *         }
+ *         else -> {
+ *             val result = matchVal
+ *             val record = when (val tryResult = result) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+ *             check(record == Vec.from(listOf("Boston", "United States", "4628910")))
+ *             Result.Ok<Unit, Error>(Unit)
+ *         }
+ *     }
+ * }
+ * return Result.Ok(Unit)
+ * ```
+ */
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> Reader<R>.intoRecords(): StringRecordsIntoIter<R> = StringRecordsIntoIter.new(this)
+
+/**
+ * Returns a borrowed iterator over all records as raw bytes.
+ *
+ * Each item yielded by this iterator is a `Result<ByteRecord, Error>`.
+ * Therefore, in order to access the record, callers must handle the
+ * possibility of error (typically with `tryBlock` or `?`).
+ *
+ * If `hasHeaders` was enabled via a `ReaderBuilder` (which is the
+ * default), then this does not include the first record.
+ *
+ * # Example
+ *
+ * ```kotlin
+ * import csv.Reader
+ * import io.github.kotlinmania.rustlang.core.error.Error
+ * import io.github.kotlinmania.rustlang.core.result.Result
+ *
+ * fun example(): Result<Unit, Error> {
+ *     val data = "city,country,pop\nBoston,United States,4628910\n"
+ *     var rdr = Reader.fromReader(data.encodeToByteArray().map { it.toUByte() })
+ *     var iter = rdr.byteRecords()
+ *     return when (val matchVal = iter.next()) {
+ *         null -> {
+ *             Result.Err<Unit, Error>(From.from("expected at least one record but got none"))
+ *         }
+ *         else -> {
+ *             val result = matchVal
+ *             val record = when (val tryResult = result) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+ *             check(record == Vec.from(listOf("Boston", "United States", "4628910")))
+ *             Result.Ok<Unit, Error>(Unit)
+ *         }
+ *     }
+ * }
+ * return Result.Ok(Unit)
+ * ```
+ */
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> Reader<R>.byteRecords(): ByteRecordsIter<R> = ByteRecordsIter.new(this)
+
+/**
+ * Returns an owned iterator over all records as raw bytes.
+ *
+ * Each item yielded by this iterator is a `Result<ByteRecord, Error>`.
+ * Therefore, in order to access the record, callers must handle the
+ * possibility of error (typically with `tryBlock` or `?`).
+ *
+ * This is mostly useful when you want to return a CSV iterator or store
+ * it somewhere.
+ *
+ * If `hasHeaders` was enabled via a `ReaderBuilder` (which is the
+ * default), then this does not include the first record.
+ *
+ * # Example
+ *
+ * ```kotlin
+ * import csv.Reader
+ * import io.github.kotlinmania.rustlang.core.error.Error
+ * import io.github.kotlinmania.rustlang.core.result.Result
+ *
+ * fun example(): Result<Unit, Error> {
+ *     val data = "city,country,pop\nBoston,United States,4628910\n"
+ *     val rdr = Reader.fromReader(data.encodeToByteArray().map { it.toUByte() })
+ *     var iter = rdr.intoByteRecords()
+ *     return when (val matchVal = iter.next()) {
+ *         null -> {
+ *             Result.Err<Unit, Error>(From.from("expected at least one record but got none"))
+ *         }
+ *         else -> {
+ *             val result = matchVal
+ *             val record = when (val tryResult = result) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+ *             check(record == Vec.from(listOf("Boston", "United States", "4628910")))
+ *             Result.Ok<Unit, Error>(Unit)
+ *         }
+ *     }
+ * }
+ * return Result.Ok(Unit)
+ * ```
+ */
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> Reader<R>.intoByteRecords(): ByteRecordsIntoIter<R> = ByteRecordsIntoIter.new(this)
+
+/**
+ * Returns a reference to the first row read by this parser.
+ *
+ * If no row has been read yet, then this will force parsing of the first
+ * row.
+ *
+ * If there was a problem parsing the row or if it wasn't valid UTF-8,
+ * then this returns an error.
+ *
+ * If the underlying reader emits EOF before any data, then this returns
+ * an empty record.
+ *
+ * Note that this method may be used regardless of whether `hasHeaders`
+ * was enabled (but it is enabled by default).
+ *
+ * # Example
+ *
+ * This example shows how to get the header row of CSV data. Notice that
+ * the header row does not appear as a record in the iterator!
+ *
+ * ```kotlin
+ * import csv.Reader
+ * import io.github.kotlinmania.rustlang.core.error.Error
+ * import io.github.kotlinmania.rustlang.core.result.Result
+ *
+ * fun example(): Result<Unit, Error> {
+ *     val data = "city,country,pop\nBoston,United States,4628910\n"
+ *     var rdr = Reader.fromReader(data.encodeToByteArray().map { it.toUByte() })
+ *     // We can read the headers before iterating.
+ *     run {
+ *         // `headers` borrows from the reader, so we put this in its
+ *         // own scope. That way, the borrow ends before we try iterating
+ *         // below. Alternatively, we could clone the headers.
+ *         val headers = when (val tryResult = rdr.headers()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+ *         check(headers == Vec.from(listOf("city", "country", "pop")))
+ *     }
+ *     when (val matchVal = rdr.records().next()) {
+ *         null -> {
+ *             return Result.Err<Unit, Error>(From.from("expected at least one record but got none"))
+ *         }
+ *         else -> {
+ *             val result = matchVal
+ *             val record = when (val tryResult = result) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+ *             check(record == Vec.from(listOf("Boston", "United States", "4628910")))
+ *         }
+ *     }
+ *     // We can also read the headers after iterating.
+ *     val headers1 = when (val tryResult = rdr.headers()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+ *     check(headers1 == Vec.from(listOf("city", "country", "pop")))
+ *     return Result.Ok<Unit, Error>(Unit)
+ * }
+ * return Result.Ok(Unit)
+ * ```
+ */
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> Reader<R>.headers(): Result<StringRecord> {
+    if (this.state.headers == null) {
+        val record = ByteRecord.new()
+        when (val tryResult = this.readByteRecordImpl(record)) { is RustResult.Ok -> tryResult.okValue(); is RustResult.Err -> return RustResult.Err(tryResult.errValue()) }
+        this.setHeadersImpl(RustResult.Err<StringRecord, ByteRecord>(record))
+    }
+    val headers = this.state.headers!!
+    return run {
+        val matchVal = headers.stringRecord
+        when (matchVal) { is RustResult.Ok -> {
+            val record1 = matchVal.okValue()
+            RustResult.Ok(record1)
+        }; is RustResult.Err -> {
+            val err = matchVal.errValue()
+            RustResult.Err(Error.new(ErrorKind.Utf8(pos = headers.byteRecord.position(), err = err.clone())))
+        } }
+    }
+}
+
+/**
+ * Returns a reference to the first row read by this parser as raw bytes.
+ *
+ * If no row has been read yet, then this will force parsing of the first
+ * row.
+ *
+ * If there was a problem parsing the row then this returns an error.
+ *
+ * If the underlying reader emits EOF before any data, then this returns
+ * an empty record.
+ *
+ * Note that this method may be used regardless of whether `hasHeaders`
+ * was enabled (but it is enabled by default).
+ *
+ * # Example
+ *
+ * This example shows how to get the header row of CSV data. Notice that
+ * the header row does not appear as a record in the iterator!
+ *
+ * ```kotlin
+ * import csv.Reader
+ * import io.github.kotlinmania.rustlang.core.error.Error
+ * import io.github.kotlinmania.rustlang.core.result.Result
+ *
+ * fun example(): Result<Unit, Error> {
+ *     val data = "city,country,pop\nBoston,United States,4628910\n"
+ *     var rdr = Reader.fromReader(data.encodeToByteArray().map { it.toUByte() })
+ *     // We can read the headers before iterating.
+ *     run {
+ *         // `headers` borrows from the reader, so we put this in its
+ *         // own scope. That way, the borrow ends before we try iterating
+ *         // below. Alternatively, we could clone the headers.
+ *         val headers = when (val tryResult = rdr.byteHeaders()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+ *         check(headers == Vec.from(listOf("city", "country", "pop")))
+ *     }
+ *     when (val matchVal = rdr.byteRecords().next()) {
+ *         null -> {
+ *             return Result.Err<Unit, Error>(From.from("expected at least one record but got none"))
+ *         }
+ *         else -> {
+ *             val result = matchVal
+ *             val record = when (val tryResult = result) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+ *             check(record == Vec.from(listOf("Boston", "United States", "4628910")))
+ *         }
+ *     }
+ *     // We can also read the headers after iterating.
+ *     val headers1 = when (val tryResult = rdr.byteHeaders()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+ *     check(headers1 == Vec.from(listOf("city", "country", "pop")))
+ *     return Result.Ok<Unit, Error>(Unit)
+ * }
+ * return Result.Ok(Unit)
+ * ```
+ */
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> Reader<R>.byteHeaders(): Result<ByteRecord> {
+    if (this.state.headers == null) {
+        val record = ByteRecord.new()
+        when (val tryResult = this.readByteRecordImpl(record)) { is RustResult.Ok -> tryResult.okValue(); is RustResult.Err -> return RustResult.Err(tryResult.errValue()) }
+        this.setHeadersImpl(RustResult.Err<StringRecord, ByteRecord>(record))
+    }
+    return RustResult.Ok(this.state.headers!!.byteRecord)
+}
+
+/**
+ * Set the headers of this CSV parser manually.
+ *
+ * This overrides any other setting (including `setByteHeaders`). Any
+ * automatic detection of headers is disabled. This may be called at any
+ * time.
+ *
+ * # Example
+ *
+ * ```kotlin
+ * import csv.Reader
+ * import csv.StringRecord
+ * import io.github.kotlinmania.rustlang.core.error.Error
+ * import io.github.kotlinmania.rustlang.core.result.Result
+ *
+ * fun example(): Result<Unit, Error> {
+ *     val data = "city,country,pop\nBoston,United States,4628910\n"
+ *     var rdr = Reader.fromReader(data.encodeToByteArray().map { it.toUByte() })
+ *     check(when (val tryResult = rdr.headers()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) } == Vec.from(listOf("city", "country", "pop")))
+ *     rdr.setHeaders(StringRecord.from(Vec.from(listOf("a", "b", "c"))))
+ *     check(when (val tryResult = rdr.headers()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) } == Vec.from(listOf("a", "b", "c")))
+ *     return Result.Ok<Unit, Error>(Unit)
+ * }
+ * return Result.Ok(Unit)
+ * ```
+ */
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> Reader<R>.setHeaders(headers: StringRecord) {
+    this.setHeadersImpl(RustResult.Ok<StringRecord, ByteRecord>(headers))
+}
+
+/**
+ * Set the headers of this CSV parser manually as raw bytes.
+ *
+ * This overrides any other setting (including `setHeaders`). Any
+ * automatic detection of headers is disabled. This may be called at any
+ * time.
+ *
+ * # Example
+ *
+ * ```kotlin
+ * import csv.ByteRecord
+ * import csv.Reader
+ * import io.github.kotlinmania.rustlang.core.error.Error
+ * import io.github.kotlinmania.rustlang.core.result.Result
+ *
+ * fun example(): Result<Unit, Error> {
+ *     val data = "city,country,pop\nBoston,United States,4628910\n"
+ *     var rdr = Reader.fromReader(data.encodeToByteArray().map { it.toUByte() })
+ *     check(when (val tryResult = rdr.byteHeaders()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) } == Vec.from(listOf("city", "country", "pop")))
+ *     rdr.setByteHeaders(ByteRecord.from(Vec.from(listOf("a", "b", "c"))))
+ *     check(when (val tryResult = rdr.byteHeaders()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) } == Vec.from(listOf("a", "b", "c")))
+ *     return Result.Ok<Unit, Error>(Unit)
+ * }
+ * return Result.Ok(Unit)
+ * ```
+ */
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> Reader<R>.setByteHeaders(headers: ByteRecord) {
+    this.setHeadersImpl(RustResult.Err<StringRecord, ByteRecord>(headers))
+}
+
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> Reader<R>.setHeadersImpl(headers: RustResult<StringRecord, ByteRecord>) {
+    // If we have string headers, then get byte headers. But if we have
+    // byte headers, then get the string headers (or a UTF-8 error).
+    var (strHeaders1, byteHeaders) =
+        when (headers) { is RustResult.Ok -> {
+            val string = headers.okValue()
+            val bytes = string.clone().intoByteRecord()
+            Pair(RustResult.Ok(string), bytes)
+        }; is RustResult.Err -> {
+            val bytes1 = headers.errValue()
+            run {
+                val matchVal = StringRecord.fromByteRecord(bytes1.clone())
+                when (matchVal) { is RustResult.Ok -> {
+                    val strHeaders = matchVal.okValue()
+                    Pair(RustResult.Ok(strHeaders), bytes1)
+                }; is RustResult.Err -> {
+                    val err = matchVal.errValue()
+                    Pair(RustResult.Err(err.utf8Error().clone()), bytes1)
+                } }
+            }
+        } }
+    if (this.state.trim.shouldTrimHeaders()) {
+        when (val matchVal1 = strHeaders1.asMut()) {
+            is RustResult.Ok -> {
+                val strHeaders2 = matchVal1.okValue()
+                strHeaders2.trim()
+            }
+            else -> {}
+        }
+        byteHeaders.trim()
+    }
+    this.state.headers = Headers(byteRecord = byteHeaders, stringRecord = strHeaders1)
+}
+
+/**
+ * Read a single row into the given record. Returns false when no more
+ * records could be read.
+ *
+ * If `hasHeaders` was enabled via a `ReaderBuilder` (which is the
+ * default), then this will never read the first record.
+ *
+ * This method is useful when you want to read records as fast as
+ * as possible. It's less ergonomic than an iterator, but it permits the
+ * caller to reuse the `StringRecord` allocation, which usually results
+ * in higher throughput.
+ *
+ * Records read via this method are guaranteed to have a position set
+ * on them, even if the reader is at EOF or if an error is returned.
+ *
+ * # Example
+ *
+ * ```kotlin
+ * import csv.Reader
+ * import csv.StringRecord
+ * import io.github.kotlinmania.rustlang.core.error.Error
+ * import io.github.kotlinmania.rustlang.core.result.Result
+ *
+ * fun example(): Result<Unit, Error> {
+ *     val data = "city,country,pop\nBoston,United States,4628910\n"
+ *     var rdr = Reader.fromReader(data.encodeToByteArray().map { it.toUByte() })
+ *     var record = StringRecord.new()
+ *     return if (when (val tryResult = rdr.readRecord(record)) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }) {
+ *         check(record == Vec.from(listOf("Boston", "United States", "4628910")))
+ *         Result.Ok<Unit, Error>(Unit)
+ *     } else {
+ *         Result.Err<Unit, Error>(From.from("expected at least one record but got none"))
+ *     }
+ * }
+ * return Result.Ok(Unit)
+ * ```
+ */
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> Reader<R>.readRecord(record: StringRecord): Result<Boolean> {
+    val result = record.read(this)
+    // We need to trim again because trimming string records includes
+    // Unicode whitespace. (ByteRecord trimming only includes ASCII
+    // whitespace.)
+    if (this.state.trim.shouldTrimFields()) {
+        record.trim()
+    }
+    return result
+}
+
+/**
+ * Read a single row into the given byte record. Returns false when no
+ * more records could be read.
+ *
+ * If `hasHeaders` was enabled via a `ReaderBuilder` (which is the
+ * default), then this will never read the first record.
+ *
+ * This method is useful when you want to read records as fast as
+ * as possible. It's less ergonomic than an iterator, but it permits the
+ * caller to reuse the `ByteRecord` allocation, which usually results
+ * in higher throughput.
+ *
+ * Records read via this method are guaranteed to have a position set
+ * on them, even if the reader is at EOF or if an error is returned.
+ *
+ * # Example
+ *
+ * ```kotlin
+ * import csv.ByteRecord
+ * import csv.Reader
+ * import io.github.kotlinmania.rustlang.core.error.Error
+ * import io.github.kotlinmania.rustlang.core.result.Result
+ *
+ * fun example(): Result<Unit, Error> {
+ *     val data = "city,country,pop\nBoston,United States,4628910\n"
+ *     var rdr = Reader.fromReader(data.encodeToByteArray().map { it.toUByte() })
+ *     var record = ByteRecord.new()
+ *     return if (when (val tryResult = rdr.readByteRecord(record)) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }) {
+ *         check(record == Vec.from(listOf("Boston", "United States", "4628910")))
+ *         Result.Ok<Unit, Error>(Unit)
+ *     } else {
+ *         Result.Err<Unit, Error>(From.from("expected at least one record but got none"))
+ *     }
+ * }
+ * return Result.Ok(Unit)
+ * ```
+ */
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> Reader<R>.readByteRecord(record: ByteRecord): Result<Boolean> {
+    if (!this.state.seeked && !this.state.hasHeaders && !this.state.first) {
+        // If the caller indicated "no headers" and we haven't yielded the
+        // first record yet, then we should yield our header row if we have
+        // one.
+        when (val matchVal = this.state.headers) {
+            null -> {}
+            else -> {
+                val headers = matchVal
+                this.state.first = true
+                record.cloneFrom(headers.byteRecord)
+                if (this.state.trim.shouldTrimFields()) {
+                    record.trim()
+                }
+                return RustResult.Ok(!record.isEmpty())
+            }
+        }
+    }
+    val ok = when (val tryResult = this.readByteRecordImpl(record)) { is RustResult.Ok -> tryResult.okValue(); is RustResult.Err -> return RustResult.Err(tryResult.errValue()) }
+    this.state.first = true
+    if (!this.state.seeked && this.state.headers == null) {
+        this.setHeadersImpl(RustResult.Err<StringRecord, ByteRecord>(record.clone()))
+        // If the end user indicated that we have headers, then we should
+        // never return the first row. Instead, we should attempt to
+        // read and return the next one.
+        if (this.state.hasHeaders) {
+            val result = this.readByteRecordImpl(record)
+            if (this.state.trim.shouldTrimFields()) {
+                record.trim()
+            }
+            return result
+        }
+    }
+    if (this.state.trim.shouldTrimFields()) {
+        record.trim()
+    }
+    return RustResult.Ok(ok)
+}
+
+/**
+ * Read a byte record from the underlying CSV reader, without accounting
+ * for headers.
+ */
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> Reader<R>.readByteRecordImpl(record: ByteRecord): Result<Boolean> {
+    record.clear()
+    record.setPosition(this.state.curPos.clone())
+    if (this.state.eof != ReaderEofState.NotEof) {
+        return RustResult.Ok(false)
+    }
+    var (outlen, endlen) = Pair(0, 0)
+    while (true) {
+        val (res, nin, nout, nend) = run {
+            val inputRes = this.rdr.fillBuf()
+            if (inputRes.isErr()) {
+                this.state.eof = ReaderEofState.IOError
+            }
+            val input = when (val tryResult = inputRes) { is RustResult.Ok -> tryResult.okValue(); is RustResult.Err -> return RustResult.Err(tryResult.errValue()) }
+            val (fields, ends) = record.asParts()
+            run { val subSlice1 = fields.asSlice().subList(outlen, fields.len()).toMutableList(); val subSlice2 = ends.asSlice().subList(endlen, ends.len()).toMutableList(); try { this.core.readRecord(input, subSlice1, subSlice2) } finally { for (subIdx1 in subSlice1.indices) fields.set((outlen) + subIdx1, subSlice1[subIdx1]); for (subIdx2 in subSlice2.indices) ends.set((endlen) + subIdx2, subSlice2[subIdx2]) } }
+        }
+        this.rdr.consume(nin)
+        val byte = this.state.curPos.byte()
+        this.state.curPos.setByte(byte + nin.toULong()).setLine(this.core.line())
+        outlen += nout
+        endlen += nend
+        when (res) {
+            InputEmpty -> { continue }
+            OutputFull -> {
+                record.expandFields()
+                continue
+            }
+            OutputEndsFull -> {
+                record.expandEnds()
+                continue
+            }
+            Record -> {
+                record.setLen(endlen)
+                when (val tryResult = this.state.addRecord(record)) { is RustResult.Ok -> tryResult.okValue(); is RustResult.Err -> return RustResult.Err(tryResult.errValue()) }
+                return RustResult.Ok(true)
+            }
+            End -> {
+                this.state.eof = ReaderEofState.Eof
+                return RustResult.Ok(false)
+            }
+        }
+    }
+}
+
+/**
+ * Return the current position of this CSV reader.
+ *
+ * The byte offset in the position returned can be used to `seek` this
+ * reader. In particular, seeking to a position returned here on the same
+ * data will result in parsing the same subsequent record.
+ *
+ * # Example: reading the position
+ *
+ * ```kotlin
+ * import csv.Position
+ * import csv.Reader
+ * import io.github.kotlinmania.rustlang.core.error.Error
+ * import io.github.kotlinmania.rustlang.core.result.Result
+ * import io.github.kotlinmania.rustlang.std.io.Cursor
+ *
+ * fun example(): Result<Unit, Error> {
+ *     val data = "city,country,popcount\nBoston,United States,4628910\nConcord,United States,42695\n"
+ *     val rdr = Reader.fromReader(Cursor.new(data))
+ *     var iter = rdr.intoRecords()
+ *     var pos = Position.new()
+ *     while (true) {
+ *         // Read the position immediately before each record.
+ *         val nextPos = iter.reader().position()
+ *         if (iter.next() == null) {
+ *             break
+ *         }
+ *         pos = nextPos
+ *     }
+ *     // `pos` should now be the position immediately before the last
+ *     // record.
+ *     check(pos.byte() == 51)
+ *     check(pos.line() == 3)
+ *     check(pos.record() == 2)
+ *     return Result.Ok<Unit, Error>(Unit)
+ * }
+ * ```
+ */
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> Reader<R>.position(): Position = this.state.curPos
+
+/**
+ * Returns true if and only if this reader has been exhausted.
+ *
+ * When this returns true, no more records can be read from this reader
+ * (unless it has been seeked to another position).
+ *
+ * # Example
+ *
+ * ```kotlin
+ * import csv.Position
+ * import csv.Reader
+ * import io.github.kotlinmania.rustlang.core.error.Error
+ * import io.github.kotlinmania.rustlang.core.result.Result
+ * import io.github.kotlinmania.rustlang.std.io.Cursor
+ *
+ * fun example(): Result<Unit, Error> {
+ *     val data = "city,country,popcount\nBoston,United States,4628910\nConcord,United States,42695\n"
+ *     var rdr = Reader.fromReader(Cursor.new(data))
+ *     check(!rdr.isDone())
+ *     for (result in rdr.records()) {
+ *         when (val tryResult = result) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+ *     }
+ *     check(rdr.isDone())
+ *     return Result.Ok<Unit, Error>(Unit)
+ * }
+ * return Result.Ok(Unit)
+ * ```
+ */
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> Reader<R>.isDone(): Boolean = this.state.eof != ReaderEofState.NotEof
+
+/**
+ * Returns true if and only if this reader has been configured to
+ * interpret the first record as a header record.
+ */
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> Reader<R>.hasHeaders(): Boolean = this.state.hasHeaders
+
+/**
+ * Returns a reference to the underlying reader.
+ */
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> Reader<R>.getRef(): R = this.rdr.getRef()
+
+/**
+ * Returns a mutable reference to the underlying reader.
+ */
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> Reader<R>.getMut(): R = this.rdr.getMut()
+
+/**
+ * Unwraps this CSV reader, returning the underlying reader.
+ *
+ * Note that any leftover data inside this reader's internal buffer is
+ * lost.
+ */
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> Reader<R>.intoInner(): R = this.rdr.intoInner()
+
+/**
+ * Seeks the underlying reader to the position given.
+ *
+ * This comes with a few caveats:
+ *
+ * * Any internal buffer associated with this reader is cleared.
+ * * If the given position does not correspond to a position immediately
+ *   before the start of a record, then the behavior of this reader is
+ *   unspecified.
+ * * Any special logic that skips the first record in the CSV reader
+ *   when reading or iterating over records is disabled.
+ *
+ * If the given position has a byte offset equivalent to the current
+ * position, then no seeking is performed.
+ *
+ * If the header row has not already been read, then this will attempt
+ * to read the header row before seeking. Therefore, it is possible that
+ * this returns an error associated with reading CSV data.
+ *
+ * Note that seeking is performed based only on the byte offset in the
+ * given position. Namely, the record or line numbers in the position may
+ * be incorrect, but this will cause any future position generated by
+ * this CSV reader to be similarly incorrect.
+ *
+ * # Example: seek to parse a record twice
+ *
+ * ```kotlin
+ * import csv.Position
+ * import csv.Reader
+ * import io.github.kotlinmania.rustlang.core.error.Error
+ * import io.github.kotlinmania.rustlang.core.result.Result
+ * import io.github.kotlinmania.rustlang.std.io.Cursor
+ *
+ * fun example(): Result<Unit, Error> {
+ *     val data = "city,country,popcount\nBoston,United States,4628910\nConcord,United States,42695\n"
+ *     val rdr = Reader.fromReader(Cursor.new(data))
+ *     var iter = rdr.intoRecords()
+ *     var pos = Position.new()
+ *     while (true) {
+ *         // Read the position immediately before each record.
+ *         val nextPos = iter.reader().position()
+ *         if (iter.next() == null) {
+ *             break
+ *         }
+ *         pos = nextPos
+ *     }
+ *     // Now seek the reader back to `pos`. This will let us read the
+ *     // last record again.
+ *     when (val tryResult = iter.readerMut().seek(pos)) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+ *     var iter1 = iter.intoReader().intoRecords()
+ *     return when (val matchVal = iter1.next()) {
+ *         null -> {
+ *             Result.Err<Unit, Error>(From.from("expected at least one record but got none"))
+ *         }
+ *         else -> {
+ *             val result = matchVal
+ *             val record = when (val tryResult = result) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+ *             check(record == Vec.from(listOf("Concord", "United States", "42695")))
+ *             Result.Ok<Unit, Error>(Unit)
+ *         }
+ *     }
+ * }
+ * return Result.Ok(Unit)
+ * ```
+ */
+public fun <R> Reader<R>.seek(pos: Position): Result<Unit> where R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>, R : io.github.kotlinmania.rustlang.core.io.seek.Seek {
+    when (val tryResult = this.byteHeaders()) { is RustResult.Ok -> tryResult.okValue(); is RustResult.Err -> return RustResult.Err(tryResult.errValue()) }
+    this.state.seeked = true
+    if (pos.byte() == this.state.curPos.byte()) {
+        return RustResult.Ok(Unit)
+    }
+    when (val tryResult = this.rdr.seek(SeekFrom.Start(pos.byte()))) { is RustResult.Ok -> tryResult.okValue(); is RustResult.Err -> return RustResult.Err(tryResult.errValue()) }
+    this.core.reset()
+    this.core.setLine(pos.line())
+    this.state.curPos = pos
+    this.state.eof = ReaderEofState.NotEof
+    return RustResult.Ok(Unit)
+}
+
+/**
+ * This is like `seek`, but provides direct control over how the seeking
+ * operation is performed via `io.SeekFrom`.
+ *
+ * The `pos` position given *should* correspond the position indicated
+ * by `seekFrom`, but there is no requirement. If the `pos` position
+ * given is incorrect, then the position information returned by this
+ * reader will be similarly incorrect.
+ *
+ * If the header row has not already been read, then this will attempt
+ * to read the header row before seeking. Therefore, it is possible that
+ * this returns an error associated with reading CSV data.
+ *
+ * Unlike `seek`, this will always cause an actual seek to be performed.
+ */
+public fun <R> Reader<R>.seekRaw(seekFrom: SeekFrom, pos: Position): Result<Unit> where R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>, R : io.github.kotlinmania.rustlang.core.io.seek.Seek {
+    when (val tryResult = this.byteHeaders()) { is RustResult.Ok -> tryResult.okValue(); is RustResult.Err -> return RustResult.Err(tryResult.errValue()) }
+    this.state.seeked = true
+    when (val tryResult = this.rdr.seek(seekFrom)) { is RustResult.Ok -> tryResult.okValue(); is RustResult.Err -> return RustResult.Err(tryResult.errValue()) }
+    this.core.reset()
+    this.core.setLine(pos.line())
+    this.state.curPos = pos
+    this.state.eof = ReaderEofState.NotEof
+    return RustResult.Ok(Unit)
+}
 
 /**
  * An owned iterator over deserialized records.
@@ -1858,54 +1946,49 @@ public open class DeserializeRecordsIntoIter<R, D>(
     public var rdr: Reader<R>,
     public var rec: StringRecord,
     public var headers: StringRecord?,
-    public var priv: Unit,
+    public var priv: PhantomData<D>,
 ) {
-    /**
-     * Return a reference to the underlying CSV reader.
-     */
-    public open fun reader(): Reader<R> = this.rdr
-
-    /**
-     * Return a mutable reference to the underlying CSV reader.
-     */
-    public open fun readerMut(): kotlin.reflect.KMutableProperty0<Reader<R>> {
-        return this::rdr
-    }
-
-    /**
-     * Drop this iterator and return the underlying CSV reader.
-     */
-    public open fun intoReader(): Reader<R> = this.rdr
-
     public companion object {
-        public fun <R, D> new(rdr: Reader<R>): DeserializeRecordsIntoIter<R, D> {
+        public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>, D : DeserializeOwned> new(rdr: Reader<R>): DeserializeRecordsIntoIter<R, D> {
             val headers =
                 if (!rdr.state.hasHeaders) {
                     null
                 } else {
                     rdr.headers().ok()
                 }
-            return DeserializeRecordsIntoIter(rdr = rdr, rec = StringRecord.new(), headers = headers, priv = Unit)
+            return DeserializeRecordsIntoIter<R, D>(rdr = rdr, rec = StringRecord.new(), headers = headers, priv = PhantomData())
         }
     }
 }
 
-public fun <R : Read<R>, D : DeserializeOwned> DeserializeRecordsIntoIter<R, D>.next(): Result<D>? =
+/**
+ * Return a reference to the underlying CSV reader.
+ */
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>, D : DeserializeOwned> DeserializeRecordsIntoIter<R, D>.reader(): Reader<R> = this.rdr
+
+/**
+ * Return a mutable reference to the underlying CSV reader.
+ */
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>, D : DeserializeOwned> DeserializeRecordsIntoIter<R, D>.readerMut(): kotlin.reflect.KMutableProperty0<Reader<R>> {
+    return this::rdr
+}
+
+/**
+ * Drop this iterator and return the underlying CSV reader.
+ */
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>, D : DeserializeOwned> DeserializeRecordsIntoIter<R, D>.intoReader(): Reader<R> = this.rdr
+
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>, D : DeserializeOwned> DeserializeRecordsIntoIter<R, D>.next(deserializeDFn: (DeRecordWrap) -> Any?): Result<D>? =
     run {
         val matchVal = this.rdr.readRecord(this.rec)
         when {
-            matchVal is RustResult.Err<*, *> -> {
+            matchVal is RustResult.Err -> {
                 val err = matchVal.errValue()
                 RustResult.Err<D, Error>(err)
             }
-            matchVal is RustResult.Ok<*, *> && matchVal.okValue() == false -> {
-                val okValueVal = matchVal.okValue()
-                null
-            }
-            else -> {
-                val okValueVal1 = matchVal.okValue()
-                this.rec.deserialize(this.headers)
-            }
+            matchVal is RustResult.Ok && matchVal.okValue() == false -> null
+            matchVal is RustResult.Ok && matchVal.okValue() == true -> this.rec.deserialize(this.headers, deserializeDFn)
+            else -> error("unreachable")
         }
     }
 
@@ -1921,47 +2004,42 @@ public open class DeserializeRecordsIter<R, D>(
     public var rdr: Reader<R>,
     public var rec: StringRecord,
     public var headers: StringRecord?,
-    public var priv: Unit,
+    public var priv: PhantomData<D>,
 ) {
-    /**
-     * Return a reference to the underlying CSV reader.
-     */
-    public open fun reader(): Reader<R> = this.rdr
-
-    /**
-     * Return a mutable reference to the underlying CSV reader.
-     */
-    public open fun readerMut(): Reader<R> = this.rdr
-
     public companion object {
-        public fun <R, D> new(rdr: Reader<R>): DeserializeRecordsIter<R, D> {
+        public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>, D : DeserializeOwned> new(rdr: Reader<R>): DeserializeRecordsIter<R, D> {
             val headers =
                 if (!rdr.state.hasHeaders) {
                     null
                 } else {
                     rdr.headers().ok()
                 }
-            return DeserializeRecordsIter(rdr = rdr, rec = StringRecord.new(), headers = headers, priv = Unit)
+            return DeserializeRecordsIter<R, D>(rdr = rdr, rec = StringRecord.new(), headers = headers, priv = PhantomData())
         }
     }
 }
 
-public fun <R : Read<R>, D : DeserializeOwned> DeserializeRecordsIter<R, D>.next(): Result<D>? =
+/**
+ * Return a reference to the underlying CSV reader.
+ */
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>, D : DeserializeOwned> DeserializeRecordsIter<R, D>.reader(): Reader<R> = this.rdr
+
+/**
+ * Return a mutable reference to the underlying CSV reader.
+ */
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>, D : DeserializeOwned> DeserializeRecordsIter<R, D>.readerMut(): Reader<R> = this.rdr
+
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>, D : DeserializeOwned> DeserializeRecordsIter<R, D>.next(deserializeDFn: (DeRecordWrap) -> Any?): Result<D>? =
     run {
         val matchVal = this.rdr.readRecord(this.rec)
         when {
-            matchVal is RustResult.Err<*, *> -> {
+            matchVal is RustResult.Err -> {
                 val err = matchVal.errValue()
                 RustResult.Err<D, Error>(err)
             }
-            matchVal is RustResult.Ok<*, *> && matchVal.okValue() == false -> {
-                val okValueVal = matchVal.okValue()
-                null
-            }
-            else -> {
-                val okValueVal1 = matchVal.okValue()
-                this.rec.deserialize(this.headers)
-            }
+            matchVal is RustResult.Ok && matchVal.okValue() == false -> null
+            matchVal is RustResult.Ok && matchVal.okValue() == true -> this.rec.deserialize(this.headers, deserializeDFn)
+            else -> error("unreachable")
         }
     }
 
@@ -1972,44 +2050,39 @@ public open class StringRecordsIntoIter<R>(
     public var rdr: Reader<R>,
     public var rec: StringRecord,
 ) {
-    /**
-     * Return a reference to the underlying CSV reader.
-     */
-    public open fun reader(): Reader<R> = this.rdr
-
-    /**
-     * Return a mutable reference to the underlying CSV reader.
-     */
-    public open fun readerMut(): kotlin.reflect.KMutableProperty0<Reader<R>> {
-        return this::rdr
-    }
-
-    /**
-     * Drop this iterator and return the underlying CSV reader.
-     */
-    public open fun intoReader(): Reader<R> = this.rdr
-
     public companion object {
-        public fun <R> new(rdr: Reader<R>): StringRecordsIntoIter<R> = StringRecordsIntoIter(rdr = rdr, rec = StringRecord.new())
+        public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> new(rdr: Reader<R>): StringRecordsIntoIter<R> = StringRecordsIntoIter(rdr = rdr, rec = StringRecord.new())
     }
 }
 
-public fun <R : Read<R>> StringRecordsIntoIter<R>.next(): Result<StringRecord>? =
+/**
+ * Return a reference to the underlying CSV reader.
+ */
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> StringRecordsIntoIter<R>.reader(): Reader<R> = this.rdr
+
+/**
+ * Return a mutable reference to the underlying CSV reader.
+ */
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> StringRecordsIntoIter<R>.readerMut(): kotlin.reflect.KMutableProperty0<Reader<R>> {
+    return this::rdr
+}
+
+/**
+ * Drop this iterator and return the underlying CSV reader.
+ */
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> StringRecordsIntoIter<R>.intoReader(): Reader<R> = this.rdr
+
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> StringRecordsIntoIter<R>.next(): Result<StringRecord>? =
     run {
         val matchVal = this.rdr.readRecord(this.rec)
         when {
-            matchVal is RustResult.Err<*, *> -> {
+            matchVal is RustResult.Err -> {
                 val err = matchVal.errValue()
                 RustResult.Err<StringRecord, Error>(err)
             }
-            matchVal is RustResult.Ok<*, *> && matchVal.okValue() == true -> {
-                val okValueVal = matchVal.okValue()
-                RustResult.Ok<StringRecord, Error>(this.rec.cloneTruncated())
-            }
-            else -> {
-                val okValueVal1 = matchVal.okValue()
-                null
-            }
+            matchVal is RustResult.Ok && matchVal.okValue() == true -> RustResult.Ok<StringRecord, Error>(this.rec.cloneTruncated())
+            matchVal is RustResult.Ok && matchVal.okValue() == false -> null
+            else -> error("unreachable")
         }
     }
 
@@ -2023,37 +2096,32 @@ public open class StringRecordsIter<R>(
     public var rdr: Reader<R>,
     public var rec: StringRecord,
 ) {
-    /**
-     * Return a reference to the underlying CSV reader.
-     */
-    public open fun reader(): Reader<R> = this.rdr
-
-    /**
-     * Return a mutable reference to the underlying CSV reader.
-     */
-    public open fun readerMut(): Reader<R> = this.rdr
-
     public companion object {
-        public fun <R> new(rdr: Reader<R>): StringRecordsIter<R> = StringRecordsIter(rdr = rdr, rec = StringRecord.new())
+        public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> new(rdr: Reader<R>): StringRecordsIter<R> = StringRecordsIter(rdr = rdr, rec = StringRecord.new())
     }
 }
 
-public fun <R : Read<R>> StringRecordsIter<R>.next(): Result<StringRecord>? =
+/**
+ * Return a reference to the underlying CSV reader.
+ */
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> StringRecordsIter<R>.reader(): Reader<R> = this.rdr
+
+/**
+ * Return a mutable reference to the underlying CSV reader.
+ */
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> StringRecordsIter<R>.readerMut(): Reader<R> = this.rdr
+
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> StringRecordsIter<R>.next(): Result<StringRecord>? =
     run {
         val matchVal = this.rdr.readRecord(this.rec)
         when {
-            matchVal is RustResult.Err<*, *> -> {
+            matchVal is RustResult.Err -> {
                 val err = matchVal.errValue()
                 RustResult.Err<StringRecord, Error>(err)
             }
-            matchVal is RustResult.Ok<*, *> && matchVal.okValue() == true -> {
-                val okValueVal = matchVal.okValue()
-                RustResult.Ok<StringRecord, Error>(this.rec.cloneTruncated())
-            }
-            else -> {
-                val okValueVal1 = matchVal.okValue()
-                null
-            }
+            matchVal is RustResult.Ok && matchVal.okValue() == true -> RustResult.Ok<StringRecord, Error>(this.rec.cloneTruncated())
+            matchVal is RustResult.Ok && matchVal.okValue() == false -> null
+            else -> error("unreachable")
         }
     }
 
@@ -2064,44 +2132,39 @@ public open class ByteRecordsIntoIter<R>(
     public var rdr: Reader<R>,
     public var rec: ByteRecord,
 ) {
-    /**
-     * Return a reference to the underlying CSV reader.
-     */
-    public open fun reader(): Reader<R> = this.rdr
-
-    /**
-     * Return a mutable reference to the underlying CSV reader.
-     */
-    public open fun readerMut(): kotlin.reflect.KMutableProperty0<Reader<R>> {
-        return this::rdr
-    }
-
-    /**
-     * Drop this iterator and return the underlying CSV reader.
-     */
-    public open fun intoReader(): Reader<R> = this.rdr
-
     public companion object {
-        public fun <R> new(rdr: Reader<R>): ByteRecordsIntoIter<R> = ByteRecordsIntoIter(rdr = rdr, rec = ByteRecord.new())
+        public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> new(rdr: Reader<R>): ByteRecordsIntoIter<R> = ByteRecordsIntoIter(rdr = rdr, rec = ByteRecord.new())
     }
 }
 
-public fun <R : Read<R>> ByteRecordsIntoIter<R>.next(): Result<ByteRecord>? =
+/**
+ * Return a reference to the underlying CSV reader.
+ */
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> ByteRecordsIntoIter<R>.reader(): Reader<R> = this.rdr
+
+/**
+ * Return a mutable reference to the underlying CSV reader.
+ */
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> ByteRecordsIntoIter<R>.readerMut(): kotlin.reflect.KMutableProperty0<Reader<R>> {
+    return this::rdr
+}
+
+/**
+ * Drop this iterator and return the underlying CSV reader.
+ */
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> ByteRecordsIntoIter<R>.intoReader(): Reader<R> = this.rdr
+
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> ByteRecordsIntoIter<R>.next(): Result<ByteRecord>? =
     run {
         val matchVal = this.rdr.readByteRecord(this.rec)
         when {
-            matchVal is RustResult.Err<*, *> -> {
+            matchVal is RustResult.Err -> {
                 val err = matchVal.errValue()
                 RustResult.Err<ByteRecord, Error>(err)
             }
-            matchVal is RustResult.Ok<*, *> && matchVal.okValue() == true -> {
-                val okValueVal = matchVal.okValue()
-                RustResult.Ok<ByteRecord, Error>(this.rec.cloneTruncated())
-            }
-            else -> {
-                val okValueVal1 = matchVal.okValue()
-                null
-            }
+            matchVal is RustResult.Ok && matchVal.okValue() == true -> RustResult.Ok<ByteRecord, Error>(this.rec.cloneTruncated())
+            matchVal is RustResult.Ok && matchVal.okValue() == false -> null
+            else -> error("unreachable")
         }
     }
 
@@ -2115,36 +2178,31 @@ public open class ByteRecordsIter<R>(
     public var rdr: Reader<R>,
     public var rec: ByteRecord,
 ) {
-    /**
-     * Return a reference to the underlying CSV reader.
-     */
-    public open fun reader(): Reader<R> = this.rdr
-
-    /**
-     * Return a mutable reference to the underlying CSV reader.
-     */
-    public open fun readerMut(): Reader<R> = this.rdr
-
     public companion object {
-        public fun <R> new(rdr: Reader<R>): ByteRecordsIter<R> = ByteRecordsIter(rdr = rdr, rec = ByteRecord.new())
+        public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> new(rdr: Reader<R>): ByteRecordsIter<R> = ByteRecordsIter(rdr = rdr, rec = ByteRecord.new())
     }
 }
 
-public fun <R : Read<R>> ByteRecordsIter<R>.next(): Result<ByteRecord>? =
+/**
+ * Return a reference to the underlying CSV reader.
+ */
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> ByteRecordsIter<R>.reader(): Reader<R> = this.rdr
+
+/**
+ * Return a mutable reference to the underlying CSV reader.
+ */
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> ByteRecordsIter<R>.readerMut(): Reader<R> = this.rdr
+
+public fun <R : io.github.kotlinmania.rustlang.alloc.io.read.Read<R>> ByteRecordsIter<R>.next(): Result<ByteRecord>? =
     run {
         val matchVal = this.rdr.readByteRecord(this.rec)
         when {
-            matchVal is RustResult.Err<*, *> -> {
+            matchVal is RustResult.Err -> {
                 val err = matchVal.errValue()
                 RustResult.Err<ByteRecord, Error>(err)
             }
-            matchVal is RustResult.Ok<*, *> && matchVal.okValue() == true -> {
-                val okValueVal = matchVal.okValue()
-                RustResult.Ok<ByteRecord, Error>(this.rec.cloneTruncated())
-            }
-            else -> {
-                val okValueVal1 = matchVal.okValue()
-                null
-            }
+            matchVal is RustResult.Ok && matchVal.okValue() == true -> RustResult.Ok<ByteRecord, Error>(this.rec.cloneTruncated())
+            matchVal is RustResult.Ok && matchVal.okValue() == false -> null
+            else -> error("unreachable")
         }
     }

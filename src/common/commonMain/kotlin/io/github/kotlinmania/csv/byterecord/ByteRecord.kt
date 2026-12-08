@@ -7,16 +7,21 @@ import io.github.kotlinmania.csv.error.Result
 import io.github.kotlinmania.csv.error.Utf8Error
 import io.github.kotlinmania.csv.error.newUtf8Error
 import io.github.kotlinmania.csv.stringrecord.StringRecord
+import io.github.kotlinmania.rustlang.alloc.alloc.Global
+import io.github.kotlinmania.rustlang.alloc.vec.Vec
 import io.github.kotlinmania.rustlang.core.char.methods.isAscii
 import io.github.kotlinmania.rustlang.core.char.methods.isAsciiWhitespace
 import io.github.kotlinmania.rustlang.core.clone.clone
 import io.github.kotlinmania.rustlang.core.cmp.max
 import io.github.kotlinmania.rustlang.core.fmt.DebugList
+import io.github.kotlinmania.rustlang.core.fmt.Error
 import io.github.kotlinmania.rustlang.core.num.checkedMul
 import io.github.kotlinmania.rustlang.core.num.checkedSub
 import io.github.kotlinmania.rustlang.core.ops.range.Range
 import io.github.kotlinmania.rustlang.core.slice.len
+import io.github.kotlinmania.rustlang.core.str.fromUtf8
 import io.github.kotlinmania.rustlang.core.str.len
+import io.github.kotlinmania.serdecore.de.Deserialize
 import io.github.kotlinmania.rustlang.core.result.Result as RustResult
 
 /**
@@ -58,10 +63,11 @@ public open class ByteRecord(
         return (this.iter().zip(other.iter())).all({ e -> e.value == e.field1 })
     }
 
-    public open fun fmt(f: StringBuilder) {
+    public open fun fmt(f: StringBuilder): RustResult<Unit, Error> {
         f.append("ByteRecord(")
         DebugList(f).entries(this.iter().map({ Bytes(it) })).finish()
         f.append(")")
+        return RustResult.Ok<Unit, Error>(Unit)
     }
 
     /**
@@ -86,6 +92,7 @@ public open class ByteRecord(
      * ```kotlin
      * import csv.ByteRecord
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      * import serde.Deserialize
      *
      * open class Row(
@@ -93,14 +100,15 @@ public open class ByteRecord(
      *     public var country: String,
      *     public var population: ULong,
      * )
-     * fun example(): Result<Unit> {
-     *     val record = ByteRecord.from(mutableListOf("Boston", "United States", "4628910"))
-     *     val row: Row = record.deserialize(null).getOrElse { return Result.failure(it) }
+     * fun example(): Result<Unit, Error> {
+     *     val record = ByteRecord.from(Vec.from(listOf("Boston", "United States", "4628910")))
+     *     val row: Row = when (val tryResult = record.deserialize(null)) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
      *     check(row.city == "Boston")
      *     check(row.country == "United States")
      *     check(row.population == 4628910uL)
-     *     return Result.success(Unit)
+     *     return Result.Ok<Unit, Error>(Unit)
      * }
+     * return Result.Ok(Unit)
      * ```
      *
      * # Example: with headers
@@ -114,28 +122,31 @@ public open class ByteRecord(
      *
      * ```kotlin
      * import csv.ByteRecord
+     * import io.github.kotlinmania.rustlang.alloc.string.RustAllocString
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      * import serde.Deserialize
      *
      * open class Row(
-     *     public var city: String,
-     *     public var country: String,
+     *     public var city: RustAllocString,
+     *     public var country: RustAllocString,
      *     public var population: ULong,
      * )
-     * fun example(): Result<Unit> {
+     * fun example(): Result<Unit, Error> {
      *     // Notice that the fields are not in the same order
      *     // as the fields in the struct!
-     *     val header = ByteRecord.from(mutableListOf("country", "city", "population"))
-     *     val record = ByteRecord.from(mutableListOf("United States", "Boston", "4628910"))
-     *     val row: Row = record.deserialize(header).getOrElse { return Result.failure(it) }
+     *     val header = ByteRecord.from(Vec.from(listOf("country", "city", "population")))
+     *     val record = ByteRecord.from(Vec.from(listOf("United States", "Boston", "4628910")))
+     *     val row: Row = when (val tryResult = record.deserialize(header)) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
      *     check(row.city == "Boston")
      *     check(row.country == "United States")
      *     check(row.population == 4628910uL)
-     *     return Result.success(Unit)
+     *     return Result.Ok<Unit, Error>(Unit)
      * }
+     * return Result.Ok(Unit)
      * ```
      */
-    public open fun <D : Deserialize> deserialize(headers: ByteRecord?): Result<D> = deserializeByteRecord(this, headers)
+    public open fun <D : Deserialize> deserialize(headers: ByteRecord?, deserializeDFn: (DeRecordWrap) -> Any?): Result<D> = deserializeByteRecord(this, headers, deserializeDFn)
 
     /**
      * Returns an iterator over all fields in this record.
@@ -147,9 +158,9 @@ public open class ByteRecord(
      * ```kotlin
      * import csv.ByteRecord
      *
-     * val record = ByteRecord.from(mutableListOf("a", "b", "c"))
+     * val record = ByteRecord.from(Vec.from(listOf("a", "b", "c")))
      * for (field in record.iter()) {
-     *     check(field == "a".encodeToByteArray() || field == "b".encodeToByteArray() || field == "c".encodeToByteArray())
+     *     check(field.contentEquals("a".encodeToByteArray()) || field.contentEquals("b".encodeToByteArray()) || field.contentEquals("c".encodeToByteArray()))
      * }
      * ```
      */
@@ -165,12 +176,12 @@ public open class ByteRecord(
      * ```kotlin
      * import csv.ByteRecord
      *
-     * val record = ByteRecord.from(mutableListOf("a", "b", "c"))
+     * val record = ByteRecord.from(Vec.from(listOf("a", "b", "c")))
      * check(record.get(1) == "b".encodeToByteArray())
      * check(record.get(3) == null)
      * ```
      */
-    public open fun get(i: Int): List<UByte>? = this.value.bounds.get(i)?.let({ range -> this.value.fields[range] })
+    public open fun get(i: Int): List<UByte>? = this.value.bounds.get(i)?.let({ range -> this.value.fields.get(range) })
 
     /**
      * Returns true if and only if this record is empty.
@@ -193,7 +204,7 @@ public open class ByteRecord(
      * ```kotlin
      * import csv.ByteRecord
      *
-     * val record = ByteRecord.from(mutableListOf("a", "b", "c"))
+     * val record = ByteRecord.from(Vec.from(listOf("a", "b", "c")))
      * check(record.len() == 3)
      * ```
      */
@@ -210,11 +221,11 @@ public open class ByteRecord(
      * ```kotlin
      * import csv.ByteRecord
      *
-     * var record = ByteRecord.from(mutableListOf("a", "b", "c"))
+     * var record = ByteRecord.from(Vec.from(listOf("a", "b", "c")))
      * check(record.len() == 3)
      * record.truncate(1)
      * check(record.len() == 1)
-     * check(record == mutableListOf("a"))
+     * check(record == Vec.from(listOf("a")))
      * ```
      */
     public open fun truncate(n: Int) {
@@ -236,7 +247,7 @@ public open class ByteRecord(
      * ```kotlin
      * import csv.ByteRecord
      *
-     * var record = ByteRecord.from(mutableListOf("a", "b", "c"))
+     * var record = ByteRecord.from(Vec.from(listOf("a", "b", "c")))
      * check(record.len() == 3)
      * record.clear()
      * check(record.len() == 0)
@@ -258,9 +269,9 @@ public open class ByteRecord(
      * ```kotlin
      * import csv.ByteRecord
      *
-     * var record = ByteRecord.from(mutableListOf("  ", "\tfoo", "bar  ", "b a z"))
+     * var record = ByteRecord.from(Vec.from(listOf("  ", "\tfoo", "bar  ", "b a z")))
      * record.trim()
-     * check(record == mutableListOf("", "foo", "bar", "b a z"))
+     * check(record == Vec.from(listOf("", "foo", "bar", "b a z")))
      * ```
      */
     public open fun trim() {
@@ -293,7 +304,7 @@ public open class ByteRecord(
      */
     public open fun pushField(field: List<UByte>) {
         val (s, e) = Pair(this.value.bounds.end(), this.value.bounds.end() + field.size)
-        while (e > this.value.fields.size) {
+        while (e > this.value.fields.len()) {
             this.expandFields()
         }
         run { val dstTmp0 = this.value.fields; val srcTmp0 = field; for (idxTmp0 in srcTmp0.indices) dstTmp0[(s) + idxTmp0] = srcTmp0[idxTmp0] }
@@ -309,18 +320,19 @@ public open class ByteRecord(
      * import csv.ByteRecord
      * import csv.ReaderBuilder
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
-     * fun example(): Result<Unit> {
+     * fun example(): Result<Unit, Error> {
      *     var record = ByteRecord.new()
      *     var rdr = ReaderBuilder.new().hasHeaders(false).fromReader(("a,b,c\nx,y,z").encodeToByteArray().map { it.toUByte() })
-     *     check(rdr.readByteRecord(record).getOrElse { return Result.failure(it) })
+     *     check(when (val tryResult = rdr.readByteRecord(record)) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) })
      *     run {
      *         val pos = (record.position() ?: error("a record position"))
      *         check(pos.byte() == 0)
      *         check(pos.line() == 1)
      *         check(pos.record() == 0)
      *     }
-     *     check(rdr.readByteRecord(record).getOrElse { return Result.failure(it) })
+     *     check(when (val tryResult = rdr.readByteRecord(record)) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) })
      *     run {
      *         val pos1 = (record.position() ?: error("a record position"))
      *         check(pos1.byte() == 6)
@@ -328,9 +340,10 @@ public open class ByteRecord(
      *         check(pos1.record() == 1)
      *     }
      *     // Finish the CSV reader for good measure.
-     *     check(!rdr.readByteRecord(record).getOrElse { return Result.failure(it) })
-     *     return Result.success(Unit)
+     *     check(!when (val tryResult = rdr.readByteRecord(record)) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) })
+     *     return Result.Ok<Unit, Error>(Unit)
      * }
+     * return Result.Ok(Unit)
      * ```
      */
     public open fun position(): Position? = this.value.pos
@@ -344,7 +357,7 @@ public open class ByteRecord(
      * import csv.ByteRecord
      * import csv.Position
      *
-     * var record = ByteRecord.from(mutableListOf("a", "b", "c"))
+     * var record = ByteRecord.from(Vec.from(listOf("a", "b", "c")))
      * var pos = Position.new()
      * pos.setByte(100)
      * pos.setLine(4)
@@ -369,12 +382,12 @@ public open class ByteRecord(
      * ```kotlin
      * import csv.ByteRecord
      *
-     * val record = ByteRecord.from(mutableListOf("foo", "quux", "z"))
+     * val record = ByteRecord.from(Vec.from(listOf("foo", "quux", "z")))
      * val range = record.range(1).expect("a record range")
      * check(record.asSlice()[range] == "quux".encodeToByteArray())
      * ```
      */
-    public open fun range(i: Int): IntRange? = this.value.bounds.get(i)
+    public open fun range(i: Int): Range<Int>? = this.value.bounds.get(i)
 
     /**
      * Return the entire row as a single byte slice. The slice returned stores
@@ -386,11 +399,11 @@ public open class ByteRecord(
      * ```kotlin
      * import csv.ByteRecord
      *
-     * val record = ByteRecord.from(mutableListOf("foo", "quux", "z"))
+     * val record = ByteRecord.from(Vec.from(listOf("foo", "quux", "z")))
      * check(record.asSlice() == "fooquuxz".encodeToByteArray())
      * ```
      */
-    public open fun asSlice(): List<UByte> = ((this.value.fields).subList(0, this.value.bounds.end()))
+    public open fun asSlice(): List<UByte> = ((this.value.fields).asSlice().subList(0, this.value.bounds.end()))
 
     /**
      * Clone this record, but only copy `fields` up to the end of bounds. This
@@ -401,14 +414,14 @@ public open class ByteRecord(
         val br = ByteRecord.new()
         br.value.pos = this.value.pos
         br.value.bounds = this.value.bounds.clone()
-        br.value.fields = ((this.value.fields).subList(0, this.value.bounds.end())).toMutableList()
+        br.value.fields = Vec.from(((this.value.fields).asSlice().subList(0, this.value.bounds.end())))
         return br
     }
 
     /**
      * Retrieve the underlying parts of a byte record.
      */
-    public open fun asParts(): Pair<MutableList<UByte>, MutableList<Int>> {
+    public open fun asParts(): Pair<Vec<UByte, Global>, Vec<Int, Global>> {
         val inner = this.value
         return Pair(inner.fields, inner.bounds.ends)
     }
@@ -424,7 +437,7 @@ public open class ByteRecord(
      * Expand the capacity for storing fields.
      */
     public open fun expandFields() {
-        val newLen = this.value.fields.size.checkedMul(2)!!
+        val newLen = this.value.fields.len().checkedMul(2)!!
         this.value.fields.resize(max(4, newLen), 0)
     }
 
@@ -442,14 +455,14 @@ public open class ByteRecord(
      */
     public open fun validate(): RustResult<Unit, Utf8Error> {
         // If the entire buffer is ASCII, then we have nothing to fear.
-        if (((this.value.fields).subList(0, this.value.bounds.end())).isAscii()) {
+        if (((this.value.fields).asSlice().subList(0, this.value.bounds.end())).isAscii()) {
             return RustResult.Ok<Unit, Utf8Error>(Unit)
         }
         // Otherwise, we must check each field individually to ensure that
         // it's valid UTF-8.
         for ((i, field) in this.iter().mapIndexed { index, item -> Pair(index, item) }) {
-            when (val matchVal = String.fromUtf8(field)) {
-                is RustResult.Err<*, *> -> {
+            when (val matchVal = fromUtf8(field)) {
+                is RustResult.Err -> {
                     val err = matchVal.errValue()
                     return RustResult.Err<Unit, Utf8Error>(newUtf8Error(i, err.validUpTo()))
                 }
@@ -467,15 +480,15 @@ public open class ByteRecord(
         val itOther = other.iterator()
         while (true) {
             run {
-                val matchVal = Pair(itRecord.next(), itOther.next())
+                val matchVal = Pair(itRecord.next(), if (itOther.hasNext()) itOther.next() else null)
                 when {
                     matchVal.first == null && matchVal.second == null -> { return true }
                     matchVal.first == null && matchVal.second != null -> { return false }
                     matchVal.first != null && matchVal.second == null -> { return false }
                     else -> {
-                        val x = matchVal.first
-                        val y = matchVal.second
-                        if (x != y.asRef()) {
+                        val x = matchVal.first!!
+                        val y = matchVal.second!!
+                        if (x != y) {
                             return false
                         }
                     }
@@ -506,12 +519,12 @@ public open class ByteRecord(
          * check(record.len() == 0)
          * ```
          *
-         * # Example: initialize a record from a `List`
+         * # Example: initialize a record from a `Vec`
          *
          * ```kotlin
          * import csv.ByteRecord
          *
-         * val record = ByteRecord.from(mutableListOf("a", "b", "c"))
+         * val record = ByteRecord.from(Vec.from(listOf("a", "b", "c")))
          * check(record.len() == 3)
          * ```
          */
@@ -524,15 +537,17 @@ public open class ByteRecord(
          * actual row contents. `fields` refers to the number of fields one
          * might expect to store.
          */
-        public fun withCapacity(buffer: Int, fields: Int): ByteRecord = ByteRecord(ByteRecordInner(pos = null, fields = MutableList(buffer) { 0u.toUByte() }, bounds = Bounds.withCapacity(fields)))
+        public fun withCapacity(buffer: Int, fields: Int): ByteRecord = ByteRecord(ByteRecordInner(pos = null, fields = Vec.fromElem(0u.toUByte(), buffer), bounds = Bounds.withCapacity(fields)))
 
         public fun from(record: StringRecord): ByteRecord = record.intoByteRecord()
     }
 }
 
-public fun ByteRecord.eq(other: List<List<UByte>>): Boolean = this.iterEq(other)
+public fun ByteRecord.eq(other: Vec<List<UByte>, Global>): Boolean = this.iterEq(other)
 
-public fun ByteRecord.eqVecT(other: List<List<UByte>>): Boolean = this.iterEq(other)
+public fun ByteRecord.eqVecT(other: Vec<List<UByte>, Global>): Boolean = this.iterEq(other)
+
+public fun ByteRecord.eq(other: List<List<UByte>>): Boolean = this.iterEq(other)
 
 public fun ByteRecord.eqTSlice(other: List<List<UByte>>): Boolean = this.iterEq(other)
 
@@ -544,23 +559,36 @@ public fun ByteRecord.eqTSlice(other: List<List<UByte>>): Boolean = this.iterEq(
  * seem to result in slightly better numbers in microbenchmarks. Methinks this
  * may heavily depend on the underlying allocator.
  */
-public open class ByteRecordInner(
+public open class ByteRecordInner internal constructor(
     /**
      * The position of this byte record.
      */
     public var pos: Position?,
-    /**
-     * All fields in this record, stored contiguously.
-     */
-    public var fields: List<UByte>,
+    fieldsCtorArg: Vec<UByte, Global>,
     /**
      * The number of and location of each field in this record.
      */
     public var bounds: Bounds,
 ) {
+    /**
+     * All fields in this record, stored contiguously.
+     */
+    public var fields: Vec<UByte, Global> = fieldsCtorArg
+        internal set
+
     public open fun clone(): ByteRecordInner = ByteRecordInner(pos, fields, bounds)
 
-    public companion object
+    public companion object {
+        public operator fun invoke(
+            pos: Position?,
+            fields: Vec<UByte, Global>,
+            bounds: Bounds,
+        ): ByteRecordInner = ByteRecordInner(
+            pos = pos,
+            fieldsCtorArg = fields,
+            bounds = bounds,
+        )
+    }
 }
 
 /**
@@ -574,9 +602,9 @@ public open class ByteRecordInner(
  * A CSV reader will automatically assign the position of each record.
  */
 public open class Position(
-    public var byte: ULong,
-    public var line: ULong,
-    public var record: ULong,
+    internal var byte: ULong,
+    internal var line: ULong,
+    internal var record: ULong,
 ) {
     public open fun clone(): Position = Position(byte, line, record)
 
@@ -637,7 +665,7 @@ public open class Bounds(
     /**
      * The ending index of each field.
      */
-    public var ends: List<Int>,
+    internal var ends: Vec<Int, Global>,
     /**
      * The number of fields in this record.
      *
@@ -645,19 +673,19 @@ public open class Bounds(
      * `ends.len()` is always the number of fields, but doing that efficiently
      * requires attention to safety. We play it safe at essentially no cost.
      */
-    public var len: Int,
+    internal var len: Int,
 ) {
     public open fun clone(): Bounds = Bounds(ends, len)
 
     /**
      * Returns the bounds of field `i`.
      */
-    public open fun get(i: Int): IntRange? {
+    public open fun get(i: Int): Range<Int>? {
         if (i >= this.len) {
             return null
         }
         val end1 =
-            when (val matchVal = this.ends.getOrNull(i)) {
+            when (val matchVal = this.ends.getChecked(i)) {
                 null -> { return null }
                 else -> {
                     val end = matchVal
@@ -665,7 +693,7 @@ public open class Bounds(
                 }
             }
         val start1 =
-            when (val matchVal1 = i.checkedSub(1)?.let({ i1 -> this.ends.getOrNull(i1) })) {
+            when (val matchVal1 = i.checkedSub(1)?.let({ i1 -> this.ends.getChecked(i1) })) {
                 null -> 0
                 else -> {
                     val start = matchVal1
@@ -678,7 +706,7 @@ public open class Bounds(
     /**
      * Returns a slice of ending positions of all fields.
      */
-    public open fun ends(): List<Int> = ((this.ends).subList(0, this.len))
+    public open fun ends(): List<Int> = ((this.ends).asSlice().subList(0, this.len))
 
     /**
      * Return the last position of the last field.
@@ -696,7 +724,7 @@ public open class Bounds(
      * Expand the capacity for storing field ending positions.
      */
     public open fun expand() {
-        val newLen = this.ends.size.checkedMul(2)!!
+        val newLen = this.ends.len().checkedMul(2)!!
         this.ends.resize(max(4, newLen), 0)
     }
 
@@ -704,10 +732,10 @@ public open class Bounds(
      * Add a new field with the given ending position.
      */
     public open fun add(pos: Int) {
-        if (this.len >= this.ends.size) {
+        if (this.len >= this.ends.len()) {
             this.expand()
         }
-        this.ends[this.len] = pos
+        this.ends.set(this.len, pos)
         this.len += 1
     }
 
@@ -718,9 +746,11 @@ public open class Bounds(
          * Create a new set of bounds with the given capacity for storing the
          * ends of fields.
          */
-        public fun withCapacity(capacity: Int): Bounds = Bounds(ends = MutableList(capacity) { 0 }, len = 0)
+        public fun withCapacity(capacity: Int): Bounds = Bounds(ends = Vec.fromElem(0, capacity), len = 0)
     }
 }
+
+public fun fromByteRecord(xs: Vec<List<UByte>, Global>): ByteRecord = ByteRecord.fromIter(xs)
 
 public fun fromByteRecord(xs: List<List<UByte>>): ByteRecord = ByteRecord.fromIter(xs)
 
@@ -732,7 +762,7 @@ public fun <I : Iterable<List<UByte>>> fromIteratorFromIterByteRecord(iter: I): 
 
 public fun <I : Iterable<List<UByte>>> ByteRecord.extend(iter: I) {
     for (x in iter) {
-        this.pushField(x.asRef())
+        this.pushField(x)
     }
 }
 
@@ -783,7 +813,7 @@ public open class ByteRecordIter(
             val end = this.r.value.bounds.ends()[this.iForward]
             this.iForward += 1
             this.lastEnd = end
-            ((this.r.value.fields).subList(start, end))
+            ((this.r.value.fields).asSlice().subList(start, end))
         }
 
     public open fun sizeHint(): Pair<Int, Int?> {
@@ -801,17 +831,17 @@ public open class ByteRecordIter(
             val start = (this.iReverse.checkedSub(1)?.let({ i -> this.r.value.bounds.ends()[i] }) ?: 0)
             val end = this.lastStart
             this.lastStart = start
-            ((this.r.value.fields).subList(start, end))
+            ((this.r.value.fields).asSlice().subList(start, end))
         }
 
     public companion object
 }
 
-public fun trimAscii(bytes: List<UByte>): List<UByte> = trimAsciiStart(trimAsciiEnd(bytes))
+internal fun trimAscii(bytes: List<UByte>): List<UByte> = trimAsciiStart(trimAsciiEnd(bytes))
 
-public fun trimAsciiStart(bytes: List<UByte>): List<UByte> {
+internal fun trimAsciiStart(bytes: List<UByte>): List<UByte> {
     var bytes1 = bytes
-    while (bytes1 != null) {
+    while (bytes1.size >= 1) {
         val first = bytes1[0]
         val rest = bytes1.subList(1, bytes1.size)
         if (first.isAsciiWhitespace()) {
@@ -823,9 +853,9 @@ public fun trimAsciiStart(bytes: List<UByte>): List<UByte> {
     return bytes1
 }
 
-public fun trimAsciiEnd(bytes: List<UByte>): List<UByte> {
+internal fun trimAsciiEnd(bytes: List<UByte>): List<UByte> {
     var bytes1 = bytes
-    while (bytes1 != null) {
+    while (bytes1.size >= 1) {
         val rest = bytes1.subList(0, bytes1.size - 1)
         val last = bytes1[bytes1.size - 1]
         if (last.isAsciiWhitespace()) {

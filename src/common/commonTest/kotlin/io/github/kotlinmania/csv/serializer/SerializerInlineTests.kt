@@ -1,43 +1,48 @@
 // port-lint: tests serializer.rs
 package io.github.kotlinmania.csv.serializer
 
+import io.github.kotlinmania.bstr.ByteSlice
 import io.github.kotlinmania.csv.error.Error
 import io.github.kotlinmania.csv.error.ErrorKind
-import io.github.kotlinmania.csv.serializer.HeaderState.*
 import io.github.kotlinmania.csv.writer.Writer
+import io.github.kotlinmania.rustlang.alloc.alloc.Global
+import io.github.kotlinmania.rustlang.alloc.string.RustAllocString
+import io.github.kotlinmania.rustlang.alloc.string.fromUtf8String
+import io.github.kotlinmania.rustlang.alloc.vec.Vec
+import io.github.kotlinmania.rustlang.alloc.vec.new
 import io.github.kotlinmania.rustlang.core.I128
 import io.github.kotlinmania.rustlang.core.U128
 import io.github.kotlinmania.rustlang.core.clone.clone
-import io.github.kotlinmania.rustlang.core.result.Result
+import io.github.kotlinmania.serdecore.ser.Serialize
 
-public fun <S : Serialize> serialize(s: S): String {
-    var wtr = Writer.fromWriter(mutableListOf())
+internal fun <S : Serialize> serialize(s: S): RustAllocString {
+    var wtr = Writer.fromWriter(Vec.new())
     s.serialize(SeRecord(wtr = wtr)).unwrap()
     wtr.writeRecord(null).unwrap()
-    return String.fromUtf8(wtr.intoInner().unwrap()).unwrap()
+    return fromUtf8String(wtr.intoInner().unwrap()).unwrap()
 }
 
 /**
  * Serialize using `SeHeader`. Returns whether a header was written and
  * the output of the writer.
  */
-public fun <S : Serialize> serializeHeader(s: S): Pair<Boolean, String> {
-    val wtr = Writer.fromWriter(mutableListOf())
+internal fun <S : Serialize> serializeHeader(s: S): Pair<Boolean, RustAllocString> {
+    val wtr = Writer.fromWriter(Vec.new())
     val wrote = run {
         val ser = SeHeader.new(wtr)
         s.serialize(ser).unwrap()
         ser.wroteHeader()
     }
-    return Pair(wrote, String.fromUtf8(wtr.intoInner().unwrap()).unwrap())
+    return Pair(wrote, fromUtf8String(wtr.intoInner().unwrap()).unwrap())
 }
 
-public fun <S : Serialize> serializeErr(s: S): Error {
-    var wtr = Writer.fromWriter(mutableListOf())
+internal fun <S : Serialize> serializeErr(s: S): Error {
+    var wtr = Writer.fromWriter(Vec.new())
     return s.serialize(SeRecord(wtr = wtr)).unwrapErr()
 }
 
-public fun <S : Serialize> serializeHeaderErr(s: S): Error {
-    val wtr = Writer.fromWriter(mutableListOf())
+internal fun <S : Serialize> serializeHeaderErr(s: S): Error {
+    val wtr = Writer.fromWriter(Vec.new())
     return s.serialize(SeHeader.new(wtr)).unwrapErr()
 }
 
@@ -153,62 +158,182 @@ public class SerializerInlineTests {
 
     @kotlin.test.Test
     public fun structUnit() {
-        open class Foo
+        StructUnitScope.run()
+    }
+
+    @kotlin.test.Test
+    public fun structNewtype() {
+        StructNewtypeScope.run()
+    }
+
+    @kotlin.test.Test
+    public fun enumUnits() {
+        EnumUnitsScope.run()
+    }
+
+    @kotlin.test.Test
+    public fun enumNewtypes() {
+        EnumNewtypesScope.run()
+    }
+
+    @kotlin.test.Test
+    public fun seq() {
+        val got = serialize(Vec.from(listOf(1, 2, 3)))
+        check(got == "1,2,3\n")
+        val (wrote, got1) = serializeHeader(Vec.from(listOf(1, 2, 3)))
+        check(!wrote)
+        check(got1 == "")
+    }
+
+    @kotlin.test.Test
+    public fun tuple() {
+        val row = Triple(true, 1.5, "hi")
+        val got = serialize(row)
+        check(got == "true,1.5,hi\n")
+        val (wrote, got1) = serializeHeader(row)
+        check(!wrote)
+        check(got1 == "")
+        val row1 = Triple(true, 1.5, Vec.from(listOf(1, 2, 3)))
+        val got2 = serialize(row1.clone())
+        check(got2 == "true,1.5,1,2,3\n")
+        val (wrote1, got3) = serializeHeader(row1.clone())
+        check(!wrote1)
+        check(got3 == "")
+    }
+
+    @kotlin.test.Test
+    public fun tupleStruct() {
+        TupleStructScope.run()
+    }
+
+    @kotlin.test.Test
+    public fun tupleVariant() {
+        TupleVariantScope.run()
+    }
+
+    @kotlin.test.Test
+    public fun enumStructVariant() {
+        EnumStructVariantScope.run()
+    }
+
+    @kotlin.test.Test
+    public fun structNoHeaders() {
+        StructNoHeadersScope.run()
+    }
+
+    @kotlin.test.Test
+    public fun structNoHeaders128() {
+        StructNoHeaders128Scope.run()
+    }
+
+    @kotlin.test.Test
+    public fun structHeaders() {
+        StructHeadersScope.run()
+    }
+
+    @kotlin.test.Test
+    public fun structHeadersNested() {
+        StructHeadersNestedScope.run()
+    }
+
+    @kotlin.test.Test
+    public fun structHeadersNestedSeq() {
+        StructHeadersNestedSeqScope.run()
+    }
+
+    @kotlin.test.Test
+    public fun structHeadersInsideTuple() {
+        StructHeadersInsideTupleScope.run()
+    }
+
+    @kotlin.test.Test
+    public fun structHeadersInsideTupleScalarBefore() {
+        StructHeadersInsideTupleScalarBeforeScope.run()
+    }
+
+    @kotlin.test.Test
+    public fun structHeadersInsideTupleScalarAfter() {
+        StructHeadersInsideTupleScalarAfterScope.run()
+    }
+
+    @kotlin.test.Test
+    public fun structHeadersInsideSeq() {
+        StructHeadersInsideSeqScope.run()
+    }
+
+    @kotlin.test.Test
+    public fun structHeadersInsideNestedTupleSeq() {
+        StructHeadersInsideNestedTupleSeqScope.run()
+    }
+}
+
+private object StructUnitScope {
+    public open class Foo {
+        public companion object
+    }
+
+    internal fun run() {
         val got = serialize(Foo())
         check(got == "Foo\n")
         val (wrote, got1) = serializeHeader(Foo())
         check(!wrote)
         check(got1 == "")
     }
+}
 
-    @kotlin.test.Test
-    public fun structNewtype() {
-        open class Foo(
-            public var value: Double,
-        ) {
-            public var field0: Double
-                get() = value
-                set(v) {
-                    value = v
-                }
-        }
+private object StructNewtypeScope {
+    public open class Foo(
+        public var value: Double,
+    ) {
+        public var field0: Double
+            get() = value
+            set(v) {
+                value = v
+            }
+
+        public companion object
+    }
+
+    internal fun run() {
         val got = serialize(Foo(1.5))
         check(got == "1.5\n")
         val (wrote, got1) = serializeHeader(Foo(1.5))
         check(!wrote)
         check(got1 == "")
     }
+}
 
-    @kotlin.test.Test
-    public fun enumUnits() {
-        sealed class Wat {
-            public data object Foo : Wat()
-            public data object Bar : Wat()
-            public data object Baz : Wat()
+private object EnumUnitsScope {
+    public sealed class Wat {
+        public data object Foo : Wat()
+        public data object Bar : Wat()
+        public data object Baz : Wat()
 
-            private fun kmDiscriminant(): Int =
-                when (this) {
-                Foo -> 0
-                Bar -> 1
-                Baz -> 2
-                }
+        private fun kmDiscriminant(): Int =
+            when (this) {
+            Foo -> 0
+            Bar -> 1
+            Baz -> 2
+            }
 
-            public fun toByte(): Byte = kmDiscriminant().toByte()
+        public fun toByte(): Byte = kmDiscriminant().toByte()
 
-            public fun toUByte(): UByte = kmDiscriminant().toUByte()
+        public fun toUByte(): UByte = kmDiscriminant().toUByte()
 
-            public fun toShort(): Short = kmDiscriminant().toShort()
+        public fun toShort(): Short = kmDiscriminant().toShort()
 
-            public fun toUShort(): UShort = kmDiscriminant().toUShort()
+        public fun toUShort(): UShort = kmDiscriminant().toUShort()
 
-            public fun toInt(): Int = kmDiscriminant()
+        public fun toInt(): Int = kmDiscriminant()
 
-            public fun toUInt(): UInt = kmDiscriminant().toUInt()
+        public fun toUInt(): UInt = kmDiscriminant().toUInt()
 
-            public fun toLong(): Long = kmDiscriminant().toLong()
+        public fun toLong(): Long = kmDiscriminant().toLong()
 
-            public fun toULong(): ULong = kmDiscriminant().toULong()
-        }
+        public fun toULong(): ULong = kmDiscriminant().toULong()
+    }
+
+    internal fun run() {
         val got = serialize({ Wat.Foo(it) })
         check(got == "Foo\n")
         val (wrote, got1) = serializeHeader({ Wat.Foo(it) })
@@ -225,22 +350,24 @@ public class SerializerInlineTests {
         check(!wrote2)
         check(got5 == "")
     }
+}
 
-    @kotlin.test.Test
-    public fun enumNewtypes() {
-        sealed class Wat {
-            public data class Foo(public var value: Int) : Wat()
-            public data class Bar(public var value: Float) : Wat()
-            public data class Baz(public var value: Boolean) : Wat()
-        }
+private object EnumNewtypesScope {
+    public sealed class Wat {
+        public data class Foo(public var value: Int) : Wat()
+        public data class Bar(public var value: Float) : Wat()
+        public data class Baz(public var value: Boolean) : Wat()
+    }
+
+    internal fun run() {
         val got = serialize(Wat.Foo(5))
         check(got == "5\n")
         val (wrote, got1) = serializeHeader(Wat.Foo(5))
         check(!wrote)
         check(got1 == "")
-        val got2 = serialize(Wat.Bar(1.5))
+        val got2 = serialize(Wat.Bar(1.5f))
         check(got2 == "1.5\n")
-        val (wrote1, got3) = serializeHeader(Wat.Bar(1.5))
+        val (wrote1, got3) = serializeHeader(Wat.Bar(1.5f))
         check(!wrote1)
         check(got3 == "")
         val got4 = serialize(Wat.Baz(true))
@@ -249,55 +376,36 @@ public class SerializerInlineTests {
         check(!wrote2)
         check(got5 == "")
     }
+}
 
-    @kotlin.test.Test
-    public fun seq() {
-        val got = serialize(mutableListOf(1, 2, 3))
-        check(got == "1,2,3\n")
-        val (wrote, got1) = serializeHeader(mutableListOf(1, 2, 3))
-        check(!wrote)
-        check(got1 == "")
+private object TupleStructScope {
+    public open class Foo(
+        public var field0: Boolean,
+        public var field1: Int,
+        public var field2: RustAllocString,
+    ) {
+        public open fun clone(): Foo = Foo(field0, field1, field2)
+
+        public companion object
     }
 
-    @kotlin.test.Test
-    public fun tuple() {
-        val row = Triple(true, 1.5, "hi")
-        val got = serialize(row)
-        check(got == "true,1.5,hi\n")
-        val (wrote, got1) = serializeHeader(row)
-        check(!wrote)
-        check(got1 == "")
-        val row1 = Triple(true, 1.5, mutableListOf(1, 2, 3))
-        val got2 = serialize(row1.clone())
-        check(got2 == "true,1.5,1,2,3\n")
-        val (wrote1, got3) = serializeHeader(row1.clone())
-        check(!wrote1)
-        check(got3 == "")
-    }
-
-    @kotlin.test.Test
-    public fun tupleStruct() {
-        open class Foo(
-            public var field0: Boolean,
-            public var field1: Int,
-            public var field2: String,
-        ) {
-            public open fun clone(): Foo = Foo(field0, field1, field2)
-        }
-        val row = Foo(false, 42, "hi".toString())
+    internal fun run() {
+        val row = Foo(false, 42, RustAllocString.from("hi"))
         val got = serialize(row.clone())
         check(got == "false,42,hi\n")
         val (wrote, got1) = serializeHeader(row.clone())
         check(!wrote)
         check(got1 == "")
     }
+}
 
-    @kotlin.test.Test
-    public fun tupleVariant() {
-        sealed class Foo {
-            public data class X(public var field0: Boolean, public var field1: Int, public var field2: String) : Foo()
-        }
-        val row = Foo.X(false, 42, "hi".toString())
+private object TupleVariantScope {
+    public sealed class Foo {
+        public data class X(public var field0: Boolean, public var field1: Int, public var field2: RustAllocString) : Foo()
+    }
+
+    internal fun run() {
+        val row = Foo.X(false, 42, RustAllocString.from("hi"))
         val err = serializeErr(row.clone())
         when (val matchVal = err.kind()) {
             is ErrorKind.Serialize -> {}
@@ -315,13 +423,15 @@ public class SerializerInlineTests {
             }
         }
     }
+}
 
-    @kotlin.test.Test
-    public fun enumStructVariant() {
-        sealed class Foo {
-            public data class X(public var a: Boolean, public var b: Int, public var c: String) : Foo()
-        }
-        val row = Foo.X(a = false, b = 1, c = "hi".into())
+private object EnumStructVariantScope {
+    public sealed class Foo {
+        public data class X(public var a: Boolean, public var b: Int, public var c: RustAllocString) : Foo()
+    }
+
+    internal fun run() {
+        val row = Foo.X(a = false, b = 1, c = "hi")
         val err = serializeErr(row.clone())
         when (val matchVal = err.kind()) {
             is ErrorKind.Serialize -> {}
@@ -339,60 +449,79 @@ public class SerializerInlineTests {
             }
         }
     }
+}
 
-    @kotlin.test.Test
-    public fun structNoHeaders() {
-        open class Foo(
-            public var x: Boolean,
-            public var y: Int,
-            public var z: String,
-        )
-        val got = serialize(Foo(x = true, y = 5, z = "hi".into()))
+private object StructNoHeadersScope {
+    public open class Foo(
+        public var x: Boolean,
+        public var y: Int,
+        public var z: RustAllocString,
+    ) {
+        public companion object
+    }
+
+    internal fun run() {
+        val got = serialize(Foo(x = true, y = 5, z = "hi"))
         check(got == "true,5,hi\n")
     }
+}
 
-    @kotlin.test.Test
-    public fun structNoHeaders128() {
-        open class Foo(
-            public var x: I128,
-            public var y: U128,
-        )
+private object StructNoHeaders128Scope {
+    public open class Foo(
+        public var x: I128,
+        public var y: U128,
+    ) {
+        public companion object
+    }
+
+    internal fun run() {
         val got = serialize(Foo(x = I128.MAX_VALUE, y = U128.MAX_VALUE))
         check(got == "170141183460469231731687303715884105727,340282366920938463463374607431768211455\n")
     }
+}
 
-    @kotlin.test.Test
-    public fun structHeaders() {
-        open class Foo(
-            public var x: Boolean,
-            public var y: Int,
-            public var z: String,
-        ) {
-            public open fun clone(): Foo = Foo(x, y, z)
-        }
-        val row = Foo(x = true, y = 5, z = "hi".into())
+private object StructHeadersScope {
+    public open class Foo(
+        public var x: Boolean,
+        public var y: Int,
+        public var z: RustAllocString,
+    ) {
+        public open fun clone(): Foo = Foo(x, y, z)
+
+        public companion object
+    }
+
+    internal fun run() {
+        val row = Foo(x = true, y = 5, z = "hi")
         val (wrote, got) = serializeHeader(row.clone())
         check(wrote)
         check(got == "x,y,z")
         val got1 = serialize(row.clone())
         check(got1 == "true,5,hi\n")
     }
+}
 
-    @kotlin.test.Test
-    public fun structHeadersNested() {
-        open class Nested(
-            public var label2: String,
-            public var value: Int,
-        ) {
-            public open fun clone(): Nested = Nested(label2, value)
-        }
-        open class Foo(
-            public var label: String,
-            public var nest: Nested,
-        ) {
-            public open fun clone(): Foo = Foo(label, nest)
-        }
-        val row = Foo(label = "foo".into(), nest = Nested(label2 = "bar".into(), value = 5))
+private object StructHeadersNestedScope {
+    public open class Foo(
+        public var label: RustAllocString,
+        public var nest: Nested,
+    ) {
+        public open fun clone(): Foo = Foo(label, nest)
+
+        public companion object
+    }
+
+    public open class Nested(
+        public var label2: RustAllocString,
+        public var value: Int,
+    ) {
+        public open fun clone(): Nested = Nested(label2, value)
+
+        public companion object
+    }
+
+    internal fun run() {
+        val row = Foo(label = "foo", nest = Nested(label2 = "bar", value = 5))
         val got = serialize(row.clone())
         check(got == "foo,bar,5\n")
         val err = serializeHeaderErr(row.clone())
@@ -404,16 +533,31 @@ public class SerializerInlineTests {
             }
         }
     }
+}
 
-    @kotlin.test.Test
-    public fun structHeadersNestedSeq() {
-        open class Foo(
-            public var label: String,
-            public var values: List<Int>,
-        ) {
-            public open fun clone(): Foo = Foo(label, values)
+private object StructHeadersNestedSeqScope {
+    public open class Foo internal constructor(
+        public var label: RustAllocString,
+        valuesCtorArg: Vec<Int, Global>,
+    ) {
+        public var values: Vec<Int, Global> = valuesCtorArg
+            internal set
+
+        public open fun clone(): Foo = Foo(label, values)
+
+        public companion object {
+            public operator fun invoke(
+                label: RustAllocString,
+                values: Vec<Int, Global>,
+            ): Foo = Foo(
+                label = label,
+                valuesCtorArg = values,
+            )
         }
-        val row = Foo(label = "foo".into(), values = mutableListOf(1, 2, 3))
+    }
+
+    internal fun run() {
+        val row = Foo(label = "foo", values = Vec.from(listOf(1, 2, 3)))
         val got = serialize(row.clone())
         check(got == "foo,1,2,3\n")
         val err = serializeHeaderErr(row.clone())
@@ -425,39 +569,50 @@ public class SerializerInlineTests {
             }
         }
     }
+}
 
-    @kotlin.test.Test
-    public fun structHeadersInsideTuple() {
-        open class Foo(
-            public var label: String,
-            public var num: Double,
-        ) {
-            public open fun clone(): Foo = Foo(label, num)
-        }
-        open class Bar(
-            public var label2: Boolean,
-            public var value: Int,
-            public var empty: Unit,
-        ) {
-            public open fun clone(): Bar = Bar(label2, value, empty)
-        }
-        val row = Triple(Foo(label = "hi".toString(), num = 5.0), Bar(label2 = true, value = 3, empty = Unit), Foo(label = "baz".toString(), num = 2.3))
+private object StructHeadersInsideTupleScope {
+    public open class Foo(
+        public var label: RustAllocString,
+        public var num: Double,
+    ) {
+        public open fun clone(): Foo = Foo(label, num)
+
+        public companion object
+    }
+
+    public open class Bar(
+        public var label2: Boolean,
+        public var value: Int,
+        public var empty: Unit,
+    ) {
+        public open fun clone(): Bar = Bar(label2, value, empty)
+
+        public companion object
+    }
+
+    internal fun run() {
+        val row = Triple(Foo(label = RustAllocString.from("hi"), num = 5.0), Bar(label2 = true, value = 3, empty = Unit), Foo(label = RustAllocString.from("baz"), num = 2.3))
         val got = serialize(row.clone())
         check(got == "hi,5.0,true,3,,baz,2.3\n")
         val (wrote, got1) = serializeHeader(row.clone())
         check(wrote)
         check(got1 == "label,num,label2,value,empty,label,num")
     }
+}
 
-    @kotlin.test.Test
-    public fun structHeadersInsideTupleScalarBefore() {
-        open class Foo(
-            public var label: String,
-            public var num: Double,
-        ) {
-            public open fun clone(): Foo = Foo(label, num)
-        }
-        val row = Pair(3.14, Foo(label = "hi".toString(), num = 5.0))
+private object StructHeadersInsideTupleScalarBeforeScope {
+    public open class Foo(
+        public var label: RustAllocString,
+        public var num: Double,
+    ) {
+        public open fun clone(): Foo = Foo(label, num)
+
+        public companion object
+    }
+
+    internal fun run() {
+        val row = Pair(3.14, Foo(label = RustAllocString.from("hi"), num = 5.0))
         val got = serialize(row.clone())
         check(got == "3.14,hi,5.0\n")
         val err = serializeHeaderErr(row.clone())
@@ -469,16 +624,20 @@ public class SerializerInlineTests {
             }
         }
     }
+}
 
-    @kotlin.test.Test
-    public fun structHeadersInsideTupleScalarAfter() {
-        open class Foo(
-            public var label: String,
-            public var num: Double,
-        ) {
-            public open fun clone(): Foo = Foo(label, num)
-        }
-        val row = Pair(Foo(label = "hi".toString(), num = 5.0), 3.14)
+private object StructHeadersInsideTupleScalarAfterScope {
+    public open class Foo(
+        public var label: RustAllocString,
+        public var num: Double,
+    ) {
+        public open fun clone(): Foo = Foo(label, num)
+
+        public companion object
+    }
+
+    internal fun run() {
+        val row = Pair(Foo(label = RustAllocString.from("hi"), num = 5.0), 3.14)
         val got = serialize(row.clone())
         check(got == "hi,5.0,3.14\n")
         val err = serializeHeaderErr(row.clone())
@@ -490,50 +649,64 @@ public class SerializerInlineTests {
             }
         }
     }
+}
 
-    @kotlin.test.Test
-    public fun structHeadersInsideSeq() {
-        open class Foo(
-            public var label: String,
-            public var num: Double,
-        ) {
-            public open fun clone(): Foo = Foo(label, num)
-        }
-        val row = mutableListOf(Foo(label = "hi".toString(), num = 5.0), Foo(label = "baz".toString(), num = 2.3))
-        val got = serialize(row.toMutableList())
+private object StructHeadersInsideSeqScope {
+    public open class Foo(
+        public var label: RustAllocString,
+        public var num: Double,
+    ) {
+        public open fun clone(): Foo = Foo(label, num)
+
+        public companion object
+    }
+
+    internal fun run() {
+        val row = Vec.from(listOf(Foo(label = RustAllocString.from("hi"), num = 5.0), Foo(label = RustAllocString.from("baz"), num = 2.3)))
+        val got = serialize(row.clone())
         check(got == "hi,5.0,baz,2.3\n")
-        val (wrote, got1) = serializeHeader(row.toMutableList())
+        val (wrote, got1) = serializeHeader(row.clone())
         check(wrote)
         check(got1 == "label,num,label,num")
     }
+}
 
-    @kotlin.test.Test
-    public fun structHeadersInsideNestedTupleSeq() {
-        open class Foo(
-            public var label: String,
-            public var num: Double,
-        ) {
-            public open fun clone(): Foo = Foo(label, num)
-        }
-        open class Baz(
-            public var value: Boolean,
-        ) {
-            public var field0: Boolean
-                get() = value
-                set(v) {
-                    value = v
-                }
+private object StructHeadersInsideNestedTupleSeqScope {
+    public open class Foo(
+        public var label: RustAllocString,
+        public var num: Double,
+    ) {
+        public open fun clone(): Foo = Foo(label, num)
 
-            public open fun clone(): Baz = Baz(value)
-        }
-        open class Bar(
-            public var label2: Baz,
-            public var value: Int,
-            public var empty: Unit,
-        ) {
-            public open fun clone(): Bar = Bar(label2, value, empty)
-        }
-        val row = Pair(Pair(Foo(label = "hi".toString(), num = 5.0), Bar(label2 = Baz(true), value = 3, empty = Unit)), mutableListOf(Foo(label = "baz".toString(), num = 2.3)))
+        public companion object
+    }
+
+    public open class Bar(
+        public var label2: Baz,
+        public var value: Int,
+        public var empty: Unit,
+    ) {
+        public open fun clone(): Bar = Bar(label2, value, empty)
+
+        public companion object
+    }
+
+    public open class Baz(
+        public var value: Boolean,
+    ) {
+        public var field0: Boolean
+            get() = value
+            set(v) {
+                value = v
+            }
+
+        public open fun clone(): Baz = Baz(value)
+
+        public companion object
+    }
+
+    internal fun run() {
+        val row = Pair(Pair(Foo(label = RustAllocString.from("hi"), num = 5.0), Bar(label2 = Baz(true), value = 3, empty = Unit)), Vec.from(listOf(Foo(label = RustAllocString.from("baz"), num = 2.3))))
         val got = serialize(row.clone())
         check(got == "hi,5.0,true,3,,baz,2.3\n")
         val (wrote, got1) = serializeHeader(row.clone())

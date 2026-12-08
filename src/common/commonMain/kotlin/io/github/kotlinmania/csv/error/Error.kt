@@ -4,7 +4,11 @@ package io.github.kotlinmania.csv.error
 import io.github.kotlinmania.csv.byterecord.ByteRecord
 import io.github.kotlinmania.csv.byterecord.Position
 import io.github.kotlinmania.csv.deserializer.DeserializeError
+import io.github.kotlinmania.rustlang.alloc.io.error.new
+import io.github.kotlinmania.rustlang.alloc.string.RustAllocString
+import io.github.kotlinmania.rustlang.core.fmt.fmt
 import io.github.kotlinmania.rustlang.core.error.Error as StdError
+import io.github.kotlinmania.rustlang.core.result.Result as RustResult
 
 /**
  * A type alias for `Result<T, csv.Error>`.
@@ -47,7 +51,7 @@ public open class Error(
      * `ErrorKind.Io`.
      */
     public open fun isIoError(): Boolean =
-        when (val matchVal = this.value) {
+        when (this.value) {
             is ErrorKind.Io -> true
             else -> false
         }
@@ -60,7 +64,7 @@ public open class Error(
      */
     public open fun position(): Position? = this.value.position()
 
-    public open fun fmt(f: StringBuilder) {
+    public open fun fmt(f: StringBuilder): io.github.kotlinmania.rustlang.core.result.Result<Unit, io.github.kotlinmania.rustlang.core.fmt.Error> =
         run {
             val matchVal = this.value
             when {
@@ -70,41 +74,41 @@ public open class Error(
                 }
                 matchVal is ErrorKind.Utf8 && matchVal.pos == null -> {
                     val err1 = matchVal.err
-                    f.append("CSV parse error: field ${err1.field()}: $err1")
+                    run { f.append("CSV parse error: field ${err1.field()}: $err1"); RustResult.Ok<Unit, io.github.kotlinmania.rustlang.core.fmt.Error>(Unit) }
                 }
                 matchVal is ErrorKind.Utf8 && matchVal.pos != null -> {
-                    val pos = matchVal.pos
+                    val pos = matchVal.pos!!
                     val err2 = matchVal.err
-                    f.append("CSV parse error: record ${pos.record()} (line ${pos.line()}, field: ${err2.field()}, byte: ${pos.byte()}): $err2")
+                    run { f.append("CSV parse error: record ${pos.record()} (line ${pos.line()}, field: ${err2.field()}, byte: ${pos.byte()}): $err2"); RustResult.Ok<Unit, io.github.kotlinmania.rustlang.core.fmt.Error>(Unit) }
                 }
                 matchVal is ErrorKind.UnequalLengths && matchVal.pos == null -> {
                     val expectedLen = matchVal.expectedLen
                     val len = matchVal.len
-                    f.append("CSV error: found record with $len fields, but the previous record has $expectedLen fields")
+                    run { f.append("CSV error: found record with $len fields, but the previous record has $expectedLen fields"); RustResult.Ok<Unit, io.github.kotlinmania.rustlang.core.fmt.Error>(Unit) }
                 }
                 matchVal is ErrorKind.UnequalLengths && matchVal.pos != null -> {
-                    val pos1 = matchVal.pos
+                    val pos1 = matchVal.pos!!
                     val expectedLen1 = matchVal.expectedLen
                     val len1 = matchVal.len
-                    f.append("CSV error: record ${pos1.record()} (line: ${pos1.line()}, byte: ${pos1.byte()}): found record with $len1 fields, but the previous record has $expectedLen1 fields")
+                    run { f.append("CSV error: record ${pos1.record()} (line: ${pos1.line()}, byte: ${pos1.byte()}): found record with $len1 fields, but the previous record has $expectedLen1 fields"); RustResult.Ok<Unit, io.github.kotlinmania.rustlang.core.fmt.Error>(Unit) }
                 }
-                matchVal == ErrorKind.Seek -> f.append("CSV error: cannot access headers of CSV data when the parser was seeked before the first record could be read")
+                matchVal == ErrorKind.Seek -> run { f.append("CSV error: cannot access headers of CSV data when the parser was seeked before the first record could be read"); RustResult.Ok<Unit, io.github.kotlinmania.rustlang.core.fmt.Error>(Unit) }
                 matchVal is ErrorKind.Serialize -> {
                     val (err3) = matchVal
-                    f.append("CSV write error: $err3")
+                    run { f.append("CSV write error: $err3"); RustResult.Ok<Unit, io.github.kotlinmania.rustlang.core.fmt.Error>(Unit) }
                 }
                 matchVal is ErrorKind.Deserialize && matchVal.pos == null -> {
                     val err4 = matchVal.err
-                    f.append("CSV deserialize error: $err4")
+                    run { f.append("CSV deserialize error: $err4"); RustResult.Ok<Unit, io.github.kotlinmania.rustlang.core.fmt.Error>(Unit) }
                 }
-                else -> {
-                    val pos2 = (matchVal as ErrorKind.Deserialize).pos
-                    val err5 = (matchVal as ErrorKind.Deserialize).err
-                    f.append("CSV deserialize error: record ${pos2.record()} (line: ${pos2.line()}, byte: ${pos2.byte()}): $err5")
+                matchVal is ErrorKind.Deserialize && matchVal.pos != null -> {
+                    val pos2 = matchVal.pos!!
+                    val err5 = matchVal.err
+                    run { f.append("CSV deserialize error: record ${pos2.record()} (line: ${pos2.line()}, byte: ${pos2.byte()}): $err5"); RustResult.Ok<Unit, io.github.kotlinmania.rustlang.core.fmt.Error>(Unit) }
                 }
+                else -> error("unreachable")
             }
         }
-    }
 
     public companion object {
         /**
@@ -112,7 +116,7 @@ public open class Error(
          */
         public fun new(kind: ErrorKind): Error = Error(kind)
 
-        public fun from(err: io.github.kotlinmania.rustlang.core.error.Error): Error = Error.new(ErrorKind.Io(err))
+        public fun from(err: io.github.kotlinmania.rustlang.core.io.error.Error): Error = Error.new(ErrorKind.Io(err))
     }
 }
 
@@ -123,7 +127,7 @@ public sealed class ErrorKind {
     /**
      * An I/O error that occurred while reading CSV data.
      */
-    public data class Io(public var value: io.github.kotlinmania.rustlang.core.error.Error) : ErrorKind()
+    public data class Io(public var value: io.github.kotlinmania.rustlang.core.io.error.Error) : ErrorKind()
     /**
      * A UTF-8 decoding error that occured while reading CSV data into Rust
      * `String`s.
@@ -144,7 +148,7 @@ public sealed class ErrorKind {
     /**
      * An error of this kind occurs only when using the Serde serializer.
      */
-    public data class Serialize(public var value: String) : ErrorKind()
+    public data class Serialize(public var value: RustAllocString) : ErrorKind()
     /**
      * An error of this kind occurs only when performing automatic
      * deserialization with serde.
@@ -160,22 +164,22 @@ public sealed class ErrorKind {
     public open fun position(): Position? =
         when (this) {
             is ErrorKind.Utf8 -> {
-                val pos = (this as ErrorKind.Utf8).pos
+                val pos = this.pos
                 pos.asRef()
             }
             is ErrorKind.UnequalLengths -> {
-                val pos1 = (this as ErrorKind.UnequalLengths).pos
+                val pos1 = this.pos
                 pos1.asRef()
             }
             is ErrorKind.Deserialize -> {
-                val pos2 = (this as ErrorKind.Deserialize).pos
+                val pos2 = this.pos
                 pos2.asRef()
             }
             else -> null
         }
 }
 
-public fun fromError(err: Error): io.github.kotlinmania.rustlang.core.error.Error = io.github.kotlinmania.rustlang.core.error.Error.new(ErrorKind.Other, err)
+public fun fromError(err: Error): io.github.kotlinmania.rustlang.core.io.error.Error = io.github.kotlinmania.rustlang.core.io.error.Error.new(io.github.kotlinmania.rustlang.core.io.error.ErrorKind.Other, err)
 
 /**
  * A UTF-8 validation error during record conversion.
@@ -199,9 +203,7 @@ public open class FromUtf8Error(
      */
     public open fun utf8Error(): Utf8Error = this.err
 
-    public open fun fmt(f: StringBuilder) {
-        this.err.fmt(f)
-    }
+    public open fun fmt(f: StringBuilder): io.github.kotlinmania.rustlang.core.result.Result<Unit, io.github.kotlinmania.rustlang.core.fmt.Error> = this.err.fmt(f)
 
     public open fun source(): StdError? = this.err
 
@@ -226,11 +228,11 @@ public open class Utf8Error(
     /**
      * The field index of a byte record in which UTF-8 validation failed.
      */
-    public var field: Int,
+    internal var field: Int,
     /**
      * The index into the given field up to which valid UTF-8 was verified.
      */
-    public var validUpTo: Int,
+    internal var validUpTo: Int,
 ) : StdError {
     public open fun clone(): Utf8Error = Utf8Error(field, validUpTo)
 
@@ -244,9 +246,7 @@ public open class Utf8Error(
      */
     public open fun validUpTo(): Int = this.validUpTo
 
-    public open fun fmt(f: StringBuilder) {
-        f.append("invalid utf-8: invalid UTF-8 in field ${this.field} near byte index ${this.validUpTo}")
-    }
+    public open fun fmt(f: StringBuilder): io.github.kotlinmania.rustlang.core.result.Result<Unit, io.github.kotlinmania.rustlang.core.fmt.Error> = run { f.append("invalid utf-8: invalid UTF-8 in field ${this.field} near byte index ${this.validUpTo}"); RustResult.Ok<Unit, io.github.kotlinmania.rustlang.core.fmt.Error>(Unit) }
 
     public companion object
 }
@@ -267,14 +267,14 @@ public fun newUtf8Error(field: Int, validUpTo: Int): Utf8Error = Utf8Error(field
  */
 public open class IntoInnerError<W>(
     public var wtr: W,
-    public var err: io.github.kotlinmania.rustlang.core.error.Error,
+    public var err: io.github.kotlinmania.rustlang.core.io.error.Error,
 ) {
     /**
      * Returns the error which caused the call to `intoInner` to fail.
      *
      * This error was returned when attempting to flush the internal buffer.
      */
-    public open fun error(): io.github.kotlinmania.rustlang.core.error.Error = this.err
+    public open fun error(): io.github.kotlinmania.rustlang.core.io.error.Error = this.err
 
     /**
      * Consumes the [IntoInnerError] and returns the error which caused the
@@ -283,7 +283,7 @@ public open class IntoInnerError<W>(
      * Unlike [IntoInnerError.error], this can be used to obtain ownership
      * of the underlying error.
      */
-    public open fun intoError(): io.github.kotlinmania.rustlang.core.error.Error = this.err
+    public open fun intoError(): io.github.kotlinmania.rustlang.core.io.error.Error = this.err
 
     /**
      * Returns the underlying writer which generated the error.
@@ -293,13 +293,9 @@ public open class IntoInnerError<W>(
      */
     public open fun intoInner(): W = this.wtr
 
-    public open fun fmt(f: StringBuilder) {
-        this.err.fmt(f)
-    }
+    public open fun fmt(f: StringBuilder): io.github.kotlinmania.rustlang.core.result.Result<Unit, io.github.kotlinmania.rustlang.core.fmt.Error> = this.err.fmt(f)
 
-    public open fun fmtDebug(f: StringBuilder) {
-        this.err.fmt(f)
-    }
+    public open fun fmtDebug(f: StringBuilder): io.github.kotlinmania.rustlang.core.result.Result<Unit, io.github.kotlinmania.rustlang.core.fmt.Error> = this.err.fmt(f)
 
     public companion object {
         /**
@@ -308,6 +304,6 @@ public open class IntoInnerError<W>(
          * (This is a visibility Note. It's public in this module, but not in the
          * crate.)
          */
-        public fun <W> new(wtr: W, err: io.github.kotlinmania.rustlang.core.error.Error): IntoInnerError<W> = IntoInnerError(wtr = wtr, err = err)
+        public fun <W> new(wtr: W, err: io.github.kotlinmania.rustlang.core.io.error.Error): IntoInnerError<W> = IntoInnerError(wtr = wtr, err = err)
     }
 }

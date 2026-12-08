@@ -1,6 +1,7 @@
 package io.github.kotlinmania.csv
 
 import io.github.kotlinmania.csv.error.Error
+import io.github.kotlinmania.serdecore.Deserializer
 import io.github.kotlinmania.rustlang.core.result.Result as RustResult
 
 /**
@@ -29,9 +30,10 @@ import io.github.kotlinmania.rustlang.core.result.Result as RustResult
  * an error.
  *
  * ```kotlin
+ * import error.Error
  * import error.Result
+ * import io.github.kotlinmania.rustlang.core.result.Result as RustResult
  * import reader.Reader
- * import std.result
  *
  * open class Row(
  *     @serde(deserializeWith = "csv.invalidOption")
@@ -41,21 +43,22 @@ import io.github.kotlinmania.rustlang.core.result.Result as RustResult
  *     @serde(deserializeWith = "csv.invalidOption")
  *     public var c: Int?,
  * )
- * fun example(): Result<Unit> {
+ * fun example(): RustResult<Unit, Error> {
  *     val data = "a,b,c\n5,\"\",xyz\n"
- *     var rdr = Reader.fromReader(data.encodeToByteArray().map { it.toUByte() })
+ *     var rdr = csv.Reader.fromReader(data.encodeToByteArray().map { it.toUByte() })
  *     return when (val matchVal = rdr.deserialize().next()) {
  *         null -> {
- *             Result.failure(From.from("expected at least one record but got none"))
+ *             RustResult.Err<Unit, Error>(From.from("expected at least one record but got none"))
  *         }
  *         else -> {
  *             val result = matchVal
- *             val record: Row = result.getOrElse { return Result.failure(it) }
+ *             val record: Row = when (val tryResult = result) { is RustResult.Ok -> tryResult.okValue(); is RustResult.Err -> return RustResult.Err<Unit, Error>(tryResult.errValue()) }
  *             check(record == Row(a = 5, b = null, c = null))
- *             Result.success(Unit)
+ *             RustResult.Ok<Unit, Error>(Unit)
  *         }
  *     }
  * }
+ * return RustResult.Ok(Unit)
  * ```
  */
 public fun <D, T> invalidOption(de: D): RustResult<T?, Error> where D : Deserializer = Option.deserialize(de).orElse({ RustResult.Ok<T?, Error>(null) })

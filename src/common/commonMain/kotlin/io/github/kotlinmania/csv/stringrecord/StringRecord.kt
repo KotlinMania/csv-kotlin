@@ -4,14 +4,24 @@ package io.github.kotlinmania.csv.stringrecord
 import io.github.kotlinmania.csv.byterecord.ByteRecord
 import io.github.kotlinmania.csv.byterecord.ByteRecordIter
 import io.github.kotlinmania.csv.byterecord.Position
+import io.github.kotlinmania.csv.byterecord.intoIter
 import io.github.kotlinmania.csv.deserializer.deserializeStringRecord
 import io.github.kotlinmania.csv.error.Error
 import io.github.kotlinmania.csv.error.ErrorKind
 import io.github.kotlinmania.csv.error.FromUtf8Error
 import io.github.kotlinmania.csv.error.Result
 import io.github.kotlinmania.csv.reader.Reader
+import io.github.kotlinmania.rustlang.alloc.alloc.Global
+import io.github.kotlinmania.rustlang.alloc.io.error.new
+import io.github.kotlinmania.rustlang.alloc.io.read.Read
+import io.github.kotlinmania.rustlang.alloc.string.RustAllocString
+import io.github.kotlinmania.rustlang.alloc.vec.Vec
+import io.github.kotlinmania.rustlang.core.ops.range.Range
 import io.github.kotlinmania.rustlang.core.slice.len
+import io.github.kotlinmania.rustlang.core.str.fromUtf8
+import io.github.kotlinmania.rustlang.core.str.fromUtf8Unchecked
 import io.github.kotlinmania.rustlang.core.str.len
+import io.github.kotlinmania.serdecore.de.Deserialize
 import io.github.kotlinmania.rustlang.core.result.Result as RustResult
 
 /**
@@ -49,9 +59,9 @@ public open class StringRecord(
 
     public open fun eq(other: StringRecord): Boolean = this.value.iterEq(other.value)
 
-    public open fun fmt(f: StringBuilder) {
-        val fields: List<String> = this.iter().toMutableList()
-        f.append("StringRecord($fields)")
+    public open fun fmt(f: StringBuilder): RustResult<Unit, io.github.kotlinmania.rustlang.core.fmt.Error> {
+        val fields: Vec<String, Global> = Vec.from(this.iter().toList())
+        return run { f.append("StringRecord($fields)"); RustResult.Ok<Unit, io.github.kotlinmania.rustlang.core.fmt.Error>(Unit) }
     }
 
     /**
@@ -76,20 +86,22 @@ public open class StringRecord(
      * ```kotlin
      * import csv.StringRecord
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
      * open class Row(
      *     public var city: String,
      *     public var country: String,
      *     public var population: ULong,
      * )
-     * fun example(): Result<Unit> {
-     *     val record = StringRecord.from(mutableListOf("Boston", "United States", "4628910"))
-     *     val row: Row = record.deserialize(null).getOrElse { return Result.failure(it) }
+     * fun example(): Result<Unit, Error> {
+     *     val record = StringRecord.from(Vec.from(listOf("Boston", "United States", "4628910")))
+     *     val row: Row = when (val tryResult = record.deserialize(null)) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
      *     check(row.city == "Boston")
      *     check(row.country == "United States")
      *     check(row.population == 4628910uL)
-     *     return Result.success(Unit)
+     *     return Result.Ok<Unit, Error>(Unit)
      * }
+     * return Result.Ok(Unit)
      * ```
      *
      * # Example: with headers
@@ -103,27 +115,30 @@ public open class StringRecord(
      *
      * ```kotlin
      * import csv.StringRecord
+     * import io.github.kotlinmania.rustlang.alloc.string.RustAllocString
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
      * open class Row(
-     *     public var city: String,
-     *     public var country: String,
+     *     public var city: RustAllocString,
+     *     public var country: RustAllocString,
      *     public var population: ULong,
      * )
-     * fun example(): Result<Unit> {
+     * fun example(): Result<Unit, Error> {
      *     // Notice that the fields are not in the same order
      *     // as the fields in the struct!
-     *     val header = StringRecord.from(mutableListOf("country", "city", "population"))
-     *     val record = StringRecord.from(mutableListOf("United States", "Boston", "4628910"))
-     *     val row: Row = record.deserialize(header).getOrElse { return Result.failure(it) }
+     *     val header = StringRecord.from(Vec.from(listOf("country", "city", "population")))
+     *     val record = StringRecord.from(Vec.from(listOf("United States", "Boston", "4628910")))
+     *     val row: Row = when (val tryResult = record.deserialize(header)) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
      *     check(row.city == "Boston")
      *     check(row.country == "United States")
      *     check(row.population == 4628910uL)
-     *     return Result.success(Unit)
+     *     return Result.Ok<Unit, Error>(Unit)
      * }
+     * return Result.Ok(Unit)
      * ```
      */
-    public open fun <D : Deserialize> deserialize(headers: StringRecord?): Result<D> = deserializeStringRecord(this, headers)
+    public open fun <D : Deserialize> deserialize(headers: StringRecord?, deserializeDFn: (DeRecordWrap) -> Any?): Result<D> = deserializeStringRecord(this, headers, deserializeDFn)
 
     /**
      * Returns an iterator over all fields in this record.
@@ -135,7 +150,7 @@ public open class StringRecord(
      * ```kotlin
      * import csv.StringRecord
      *
-     * val record = StringRecord.from(mutableListOf("a", "b", "c"))
+     * val record = StringRecord.from(Vec.from(listOf("a", "b", "c")))
      * for (field in record.iter()) {
      *     check(field == "a" || field == "b" || field == "c")
      * }
@@ -153,18 +168,18 @@ public open class StringRecord(
      * ```kotlin
      * import csv.StringRecord
      *
-     * val record = StringRecord.from(mutableListOf("a", "b", "c"))
+     * val record = StringRecord.from(Vec.from(listOf("a", "b", "c")))
      * check(record.get(1) == "b")
      * check(record.get(3) == null)
      * ```
      */
     public open fun get(i: Int): String? =
         this.value.get(i)?.let({ bytes ->
-            check(String.fromUtf8(bytes).isOk())
+            check(fromUtf8(bytes).isOk())
             // This is safe because we guarantee that all string records
             // have a valid UTF-8 buffer. It's also safe because we
             // individually check each field for valid UTF-8.
-            String.fromUtf8Unchecked(bytes)
+            fromUtf8Unchecked(bytes)
         })
 
     /**
@@ -188,7 +203,7 @@ public open class StringRecord(
      * ```kotlin
      * import csv.StringRecord
      *
-     * val record = StringRecord.from(mutableListOf("a", "b", "c"))
+     * val record = StringRecord.from(Vec.from(listOf("a", "b", "c")))
      * check(record.len() == 3)
      * ```
      */
@@ -205,11 +220,11 @@ public open class StringRecord(
      * ```kotlin
      * import csv.StringRecord
      *
-     * var record = StringRecord.from(mutableListOf("a", "b", "c"))
+     * var record = StringRecord.from(Vec.from(listOf("a", "b", "c")))
      * check(record.len() == 3)
      * record.truncate(1)
      * check(record.len() == 1)
-     * check(record == mutableListOf("a"))
+     * check(record == Vec.from(listOf("a")))
      * ```
      */
     public open fun truncate(n: Int) {
@@ -227,7 +242,7 @@ public open class StringRecord(
      * ```kotlin
      * import csv.StringRecord
      *
-     * var record = StringRecord.from(mutableListOf("a", "b", "c"))
+     * var record = StringRecord.from(Vec.from(listOf("a", "b", "c")))
      * check(record.len() == 3)
      * record.clear()
      * check(record.len() == 0)
@@ -248,9 +263,9 @@ public open class StringRecord(
      * ```kotlin
      * import csv.StringRecord
      *
-     * var record = StringRecord.from(mutableListOf("  ", "　\tfoo ", "bar  ", "b a z"))
+     * var record = StringRecord.from(Vec.from(listOf("  ", "　\tfoo ", "bar  ", "b a z")))
      * record.trim()
-     * check(record == mutableListOf("", "foo", "bar", "b a z"))
+     * check(record == Vec.from(listOf("", "foo", "bar", "b a z")))
      * ```
      */
     public open fun trim() {
@@ -262,7 +277,7 @@ public open class StringRecord(
         // Note: We could likely do this in place, but for now, we allocate.
         val trimmed = StringRecord.withCapacity(selfMut.asSlice().length, selfMut.len())
         trimmed.setPosition(selfMut.position())
-        for (field in selfMut) {
+        for (field in selfMut.intoIter()) {
             trimmed.pushField(field.trim())
         }
         selfMut = trimmed
@@ -294,18 +309,19 @@ public open class StringRecord(
      * import csv.ReaderBuilder
      * import csv.StringRecord
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
-     * fun example(): Result<Unit> {
+     * fun example(): Result<Unit, Error> {
      *     var record = StringRecord.new()
      *     var rdr = ReaderBuilder.new().hasHeaders(false).fromReader(("a,b,c\nx,y,z").encodeToByteArray().map { it.toUByte() })
-     *     check(rdr.readRecord(record).getOrElse { return Result.failure(it) })
+     *     check(when (val tryResult = rdr.readRecord(record)) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) })
      *     run {
      *         val pos = (record.position() ?: error("a record position"))
      *         check(pos.byte() == 0)
      *         check(pos.line() == 1)
      *         check(pos.record() == 0)
      *     }
-     *     check(rdr.readRecord(record).getOrElse { return Result.failure(it) })
+     *     check(when (val tryResult = rdr.readRecord(record)) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) })
      *     run {
      *         val pos1 = (record.position() ?: error("a record position"))
      *         check(pos1.byte() == 6)
@@ -313,9 +329,10 @@ public open class StringRecord(
      *         check(pos1.record() == 1)
      *     }
      *     // Finish the CSV reader for good measure.
-     *     check(!rdr.readRecord(record).getOrElse { return Result.failure(it) })
-     *     return Result.success(Unit)
+     *     check(!when (val tryResult = rdr.readRecord(record)) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) })
+     *     return Result.Ok<Unit, Error>(Unit)
      * }
+     * return Result.Ok(Unit)
      * ```
      */
     public open fun position(): Position? = this.value.position()
@@ -329,7 +346,7 @@ public open class StringRecord(
      * import csv.Position
      * import csv.StringRecord
      *
-     * var record = StringRecord.from(mutableListOf("a", "b", "c"))
+     * var record = StringRecord.from(Vec.from(listOf("a", "b", "c")))
      * var pos = Position.new()
      * pos.setByte(100)
      * pos.setLine(4)
@@ -356,12 +373,12 @@ public open class StringRecord(
      * ```kotlin
      * import csv.StringRecord
      *
-     * val record = StringRecord.from(mutableListOf("foo", "quux", "z"))
+     * val record = StringRecord.from(Vec.from(listOf("foo", "quux", "z")))
      * val range = record.range(1).expect("a record range")
      * check(record.asSlice()[range] == "quux")
      * ```
      */
-    public open fun range(i: Int): IntRange? = this.value.range(i)
+    public open fun range(i: Int): Range<Int>? = this.value.range(i)
 
     /**
      * Return the entire row as a single string slice. The slice returned
@@ -373,16 +390,16 @@ public open class StringRecord(
      * ```kotlin
      * import csv.StringRecord
      *
-     * val record = StringRecord.from(mutableListOf("foo", "quux", "z"))
+     * val record = StringRecord.from(Vec.from(listOf("foo", "quux", "z")))
      * check(record.asSlice() == "fooquuxz")
      * ```
      */
     public open fun asSlice(): String {
-        check(String.fromUtf8(this.value.asSlice()).isOk())
+        check(fromUtf8(this.value.asSlice()).isOk())
         // This is safe because we guarantee that each field is valid UTF-8.
         // If each field is valid UTF-8, then the entire buffer (up to the end
         // of the last field) must also be valid UTF-8.
-        return String.fromUtf8Unchecked(this.value.asSlice())
+        return fromUtf8Unchecked(this.value.asSlice())
     }
 
     /**
@@ -394,7 +411,7 @@ public open class StringRecord(
      * ```kotlin
      * import csv.StringRecord
      *
-     * val strRecord = StringRecord.from(mutableListOf("a", "b", "c"))
+     * val strRecord = StringRecord.from(Vec.from(listOf("a", "b", "c")))
      * val byteRecord = strRecord.asByteRecord()
      * check(byteRecord[2] == "c".encodeToByteArray())
      * ```
@@ -410,7 +427,7 @@ public open class StringRecord(
      * ```kotlin
      * import csv.StringRecord
      *
-     * val strRecord = StringRecord.from(mutableListOf("a", "b", "c"))
+     * val strRecord = StringRecord.from(Vec.from(listOf("a", "b", "c")))
      * val byteRecord = strRecord.intoByteRecord()
      * check(byteRecord[2] == "c".encodeToByteArray())
      * ```
@@ -422,10 +439,10 @@ public open class StringRecord(
      * import csv.StringRecord
      *
      * // Using ByteRecord.from...
-     * val strRecord = StringRecord.from(mutableListOf("a", "b", "c"))
+     * val strRecord = StringRecord.from(Vec.from(listOf("a", "b", "c")))
      * check(ByteRecord.from(strRecord).len() == 3)
      * // Using StringRecord.into...
-     * val strRecord1 = StringRecord.from(mutableListOf("a", "b", "c"))
+     * val strRecord1 = StringRecord.from(Vec.from(listOf("a", "b", "c")))
      * val byteRecord: ByteRecord = strRecord1.into()
      * check(byteRecord.len() == 3)
      * ```
@@ -457,29 +474,28 @@ public open class StringRecord(
         val utf8Res =
             run {
                 val matchVal = this.value.validate()
-                when (matchVal) { is RustResult.Ok<*, *> -> {
-                    RustResult.Ok(Unit)
-                }; is RustResult.Err<*, *> -> {
+                when (matchVal) { is RustResult.Ok -> {
+                    RustResult.Ok<Boolean, Error>(Unit)
+                }; is RustResult.Err -> {
                     val err = matchVal.errValue()
                     // If this record isn't valid UTF-8, then completely wipe it.
                     this.value.clear()
-                    RustResult.Err(err)
+                    RustResult.Err<Boolean, Error>(err)
                 } }
             }
         return run {
             val matchVal1 = Pair(readRes, utf8Res)
             when {
-                matchVal1.first is RustResult.Err<*, *> -> {
+                matchVal1.first is RustResult.Err -> {
                     val err1 = matchVal1.first.errValue()
-                    RustResult.Err(err1)
+                    RustResult.Err<Boolean, Error>(err1)
                 }
-                matchVal1.first is RustResult.Ok<*, *> && matchVal1.second is RustResult.Err<*, *> -> {
-                    val err2 = matchVal1.second.errValue()
-                    RustResult.Err(Error.new(ErrorKind.Utf8(pos = pos, err = err2)))
+                matchVal1.first is RustResult.Ok && matchVal1.second is RustResult.Err -> {
+                    val err2 = (matchVal1.second as RustResult.Err<*, *>).errValue()
+                    RustResult.Err<Boolean, Error>(Error.new(ErrorKind.Utf8(pos = pos, err = err2)))
                 }
                 else -> {
                     val eof = matchVal1.first.okValue()
-                    val okValueVal = matchVal1.second.okValue()
                     RustResult.Ok<Boolean, Error>(eof)
                 }
             }
@@ -508,12 +524,12 @@ public open class StringRecord(
          * check(record.len() == 0)
          * ```
          *
-         * # Example: initialize a record from a `List`
+         * # Example: initialize a record from a `Vec`
          *
          * ```kotlin
          * import csv.StringRecord
          *
-         * val record = StringRecord.from(mutableListOf("a", "b", "c"))
+         * val record = StringRecord.from(Vec.from(listOf("a", "b", "c")))
          * check(record.len() == 3)
          * ```
          */
@@ -541,13 +557,15 @@ public open class StringRecord(
          * import csv.ByteRecord
          * import csv.StringRecord
          * import io.github.kotlinmania.rustlang.core.error.Error
+         * import io.github.kotlinmania.rustlang.core.result.Result
          *
-         * fun example(): Result<Unit> {
-         *     val byteRecord = ByteRecord.from(mutableListOf("a", "b", "c"))
-         *     val strRecord = StringRecord.fromByteRecord(byteRecord).getOrElse { return Result.failure(it) }
+         * fun example(): Result<Unit, Error> {
+         *     val byteRecord = ByteRecord.from(Vec.from(listOf("a", "b", "c")))
+         *     val strRecord = when (val tryResult = StringRecord.fromByteRecord(byteRecord)) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
          *     check(strRecord.len() == 3)
-         *     return Result.success(Unit)
+         *     return Result.Ok<Unit, Error>(Unit)
          * }
+         * return Result.Ok(Unit)
          * ```
          *
          * # Example: invalid UTF-8
@@ -556,7 +574,7 @@ public open class StringRecord(
          * import csv.ByteRecord
          * import csv.StringRecord
          *
-         * val byteRecord = ByteRecord.from(mutableListOf("quux".encodeToByteArray(), "fooÿbar".encodeToByteArray(), "c".encodeToByteArray()))
+         * val byteRecord = ByteRecord.from(Vec.from(listOf("quux".encodeToByteArray(), "fooÿbar".encodeToByteArray(), "c".encodeToByteArray())))
          * val err = StringRecord.fromByteRecord(byteRecord).unwrapErr()
          * check(err.utf8Error().field() == 1)
          * check(err.utf8Error().validUpTo() == 3)
@@ -565,9 +583,9 @@ public open class StringRecord(
         public fun fromByteRecord(record: ByteRecord): RustResult<StringRecord, FromUtf8Error> =
             run {
                 val matchVal = record.validate()
-                when (matchVal) { is RustResult.Ok<*, *> -> {
+                when (matchVal) { is RustResult.Ok -> {
                     RustResult.Ok<StringRecord, FromUtf8Error>(StringRecord(record))
-                }; is RustResult.Err<*, *> -> {
+                }; is RustResult.Err -> {
                     val err = matchVal.errValue()
                     RustResult.Err<StringRecord, FromUtf8Error>(FromUtf8Error.new(record, err))
                 } }
@@ -586,7 +604,7 @@ public open class StringRecord(
          * import csv.ByteRecord
          * import csv.StringRecord
          *
-         * val byteRecord = ByteRecord.from(mutableListOf("a", "b", "c"))
+         * val byteRecord = ByteRecord.from(Vec.from(listOf("a", "b", "c")))
          * val strRecord = StringRecord.fromByteRecordLossy(byteRecord)
          * check(strRecord.len() == 3)
          * ```
@@ -597,7 +615,7 @@ public open class StringRecord(
          * import csv.ByteRecord
          * import csv.StringRecord
          *
-         * val byteRecord = ByteRecord.from(mutableListOf("quux".encodeToByteArray(), "fooÿbar".encodeToByteArray(), "c".encodeToByteArray()))
+         * val byteRecord = ByteRecord.from(Vec.from(listOf("quux".encodeToByteArray(), "fooÿbar".encodeToByteArray(), "c".encodeToByteArray())))
          * val strRecord = StringRecord.fromByteRecordLossy(byteRecord)
          * check(strRecord[0] == "quux")
          * check(strRecord[1] == "foo�bar")
@@ -607,26 +625,30 @@ public open class StringRecord(
         public fun fromByteRecordLossy(record: ByteRecord): StringRecord {
             // If the record is valid UTF-8, then take the easy path.
             when (val matchVal = record.validate()) {
-                is RustResult.Ok<*, *> -> {
+                is RustResult.Ok -> {
                     return StringRecord(record)
                 }
                 else -> {}
             }
             // Note: We can be faster here. Not sure if it's worth it.
-            val strRecord = StringRecord.withCapacity(record.asSlice().len(), record.len())
-            for (field in record) {
-                strRecord.pushField(String.fromUtf8Lossy(field))
+            val strRecord = StringRecord.withCapacity(record.asSlice().size, record.len())
+            for (field in record.intoIter()) {
+                strRecord.pushField(RustAllocString.fromUtf8Lossy(field))
             }
             return strRecord
         }
     }
 }
 
+public fun StringRecord.eq(other: Vec<List<UByte>, Global>): Boolean = this.value.iterEq(other)
+
+public fun StringRecord.eqVecT(other: Vec<List<UByte>, Global>): Boolean = this.value.iterEq(other)
+
 public fun StringRecord.eq(other: List<List<UByte>>): Boolean = this.value.iterEq(other)
 
-public fun StringRecord.eqVecT(other: List<List<UByte>>): Boolean = this.value.iterEq(other)
-
 public fun StringRecord.eqTSlice(other: List<List<UByte>>): Boolean = this.value.iterEq(other)
+
+public fun fromStringRecord(xs: Vec<String, Global>): StringRecord = StringRecord.fromIter(xs)
 
 public fun fromStringRecord(xs: List<String>): StringRecord = StringRecord.fromIter(xs)
 
@@ -638,7 +660,7 @@ public fun <I : Iterable<String>> fromIteratorFromIterStringRecord(iter: I): Str
 
 public fun <I : Iterable<String>> StringRecord.extend(iter: I) {
     for (x in iter) {
-        this.pushField(x.asRef())
+        this.pushField(x)
     }
 }
 
@@ -670,9 +692,9 @@ public open class StringRecordIter(
 
     public open fun next(): String? =
         this.value.next()?.let({ bytes ->
-            check(String.fromUtf8(bytes).isOk())
+            check(fromUtf8(bytes).isOk())
             // See StringRecord.get for safety argument.
-            String.fromUtf8Unchecked(bytes)
+            fromUtf8Unchecked(bytes)
         })
 
     public open fun sizeHint(): Pair<Int, Int?> = this.value.sizeHint()
@@ -681,9 +703,9 @@ public open class StringRecordIter(
 
     public open fun nextBack(): String? =
         this.value.nextBack()?.let({ bytes ->
-            check(String.fromUtf8(bytes).isOk())
+            check(fromUtf8(bytes).isOk())
             // See StringRecord.get for safety argument.
-            String.fromUtf8Unchecked(bytes)
+            fromUtf8Unchecked(bytes)
         })
 
     public companion object

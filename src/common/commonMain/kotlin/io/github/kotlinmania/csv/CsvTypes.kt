@@ -53,12 +53,12 @@ public sealed class QuoteStyle {
 
     public fun toULong(): ULong = kmDiscriminant().toULong()
 
-    public open fun toCore(): QuoteStyle =
+    public open fun toCore(): io.github.kotlinmania.csvcore.QuoteStyle =
         when (this) {
-            QuoteStyle.Always -> QuoteStyle.Always
-            QuoteStyle.Necessary -> QuoteStyle.Necessary
-            QuoteStyle.NonNumeric -> QuoteStyle.NonNumeric
-            QuoteStyle.Never -> QuoteStyle.Never
+            QuoteStyle.Always -> io.github.kotlinmania.csvcore.QuoteStyle.Always
+            QuoteStyle.Necessary -> io.github.kotlinmania.csvcore.QuoteStyle.Necessary
+            QuoteStyle.NonNumeric -> io.github.kotlinmania.csvcore.QuoteStyle.NonNumeric
+            QuoteStyle.Never -> io.github.kotlinmania.csvcore.QuoteStyle.Never
         }
 }
 
@@ -81,12 +81,12 @@ public sealed class Terminator {
     /**
      * Convert this to the csvCore type of the same name.
      */
-    public open fun toCore(): Terminator =
+    public open fun toCore(): io.github.kotlinmania.csvcore.Terminator =
         when (this) {
-            Terminator.Crlf -> Terminator.Crlf
+            Terminator.Crlf -> io.github.kotlinmania.csvcore.Terminator.Crlf
             is Terminator.Any -> {
-                val (b) = this as Terminator.Any
-                Terminator.Any(b)
+                val (b) = this
+                io.github.kotlinmania.csvcore.Terminator.Any(b)
             }
         }
 }

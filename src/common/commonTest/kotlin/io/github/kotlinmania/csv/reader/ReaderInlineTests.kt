@@ -6,16 +6,20 @@ import io.github.kotlinmania.csv.byterecord.ByteRecord
 import io.github.kotlinmania.csv.byterecord.Position
 import io.github.kotlinmania.csv.error.ErrorKind
 import io.github.kotlinmania.csv.stringrecord.StringRecord
+import io.github.kotlinmania.csvcore.readrecordresult.*
+import io.github.kotlinmania.rustlang.alloc.vec.Vec
 import io.github.kotlinmania.rustlang.core.clone.clone
+import io.github.kotlinmania.rustlang.core.io.cursor.Cursor
 import io.github.kotlinmania.rustlang.core.slice.len
+import io.github.kotlinmania.rustlang.core.str.fromUtf8
 import io.github.kotlinmania.rustlang.core.str.len
 import io.github.kotlinmania.rustlang.core.result.Result as RustResult
 
-public fun b(s: String): List<UByte> = s.encodeToByteArray().map { it.toUByte() }
+internal fun b(s: String): List<UByte> = s.encodeToByteArray().map { it.toUByte() }
 
-public fun s(b: List<UByte>): String = String.fromUtf8(b).unwrap()
+internal fun s(b: List<UByte>): String = fromUtf8(b).unwrap()
 
-public fun newpos(byte: ULong, line: ULong, record: ULong): Position {
+internal fun newpos(byte: ULong, line: ULong, record: ULong): Position {
     val p = Position.new()
     p.setByte(byte).setLine(line).setRecord(record)
     return p
@@ -100,7 +104,7 @@ public class ReaderInlineTests {
             val matchVal = rdr.headers().unwrapErr().kind()
             when {
                 matchVal is ErrorKind.Utf8 && matchVal.pos != null -> {
-                    val pos = matchVal.pos
+                    val pos = matchVal.pos!!
                     val err = matchVal.err
                     check(pos == newpos(0, 1, 0))
                     check(err.field() == 1)
@@ -152,7 +156,7 @@ public class ReaderInlineTests {
         check(1 == rec.len())
         check("foo" == s(rec[0]))
         when (val matchVal = rdr.readByteRecord(rec)) {
-            is RustResult.Err<*, *> -> {
+            is RustResult.Err -> {
                 val err = matchVal.errValue()
                 run {
                     val matchVal1 = err.kind()
@@ -201,7 +205,7 @@ public class ReaderInlineTests {
         check(1 == rec.len())
         check("foo" == s(rec[0]))
         when (val matchVal = rdr.readByteRecord(rec)) {
-            is RustResult.Err<*, *> -> {
+            is RustResult.Err -> {
                 val err = matchVal.errValue()
                 run {
                     val matchVal1 = err.kind()
@@ -281,7 +285,7 @@ public class ReaderInlineTests {
             val matchVal = rdr.headers().unwrapErr().kind()
             when {
                 matchVal is ErrorKind.Utf8 && matchVal.pos != null -> {
-                    val pos = matchVal.pos
+                    val pos = matchVal.pos!!
                     val err = matchVal.err
                     check(pos == newpos(0, 1, 0))
                     check(err.field() == 1)
@@ -347,13 +351,13 @@ public class ReaderInlineTests {
         val rdr = ReaderBuilder.new().fromReader(Cursor.new(data))
         rdr.seek(newpos(18, 3, 2)).unwrap()
         val rec = StringRecord.new()
-        check(18 == rdr.position().byte())
+        check(18uL == rdr.position().byte())
         check(rdr.readRecord(rec).unwrap())
         check(3 == rec.len())
         check("d" == rec[0])
-        check(24 == rdr.position().byte())
-        check(4 == rdr.position().line())
-        check(3 == rdr.position().record())
+        check(24uL == rdr.position().byte())
+        check(4uL == rdr.position().line())
+        check(3uL == rdr.position().record())
         check(rdr.readRecord(rec).unwrap())
         check(3 == rec.len())
         check("g" == rec[0])
@@ -367,7 +371,7 @@ public class ReaderInlineTests {
         val data = b("foo,bar,baz\na,b,c\nd,e,f\ng,h,i")
         val rdr = ReaderBuilder.new().fromReader(Cursor.new(data))
         rdr.seek(newpos(18, 3, 2)).unwrap()
-        check(rdr.headers().unwrap() == mutableListOf("foo", "bar", "baz"))
+        check(rdr.headers().unwrap() == Vec.from(listOf("foo", "bar", "baz")))
     }
 
     // Test that we can read headers after seeking if the headers were read
@@ -397,13 +401,13 @@ public class ReaderInlineTests {
     public fun positionsNoHeaders() {
         val rdr = ReaderBuilder.new().hasHeaders(false).fromReader(("a,b,c\nx,y,z").encodeToByteArray().map { it.toUByte() }).intoRecords()
         val pos = rdr.next()!!.unwrap().position()!!.clone()
-        check(pos.byte() == 0)
-        check(pos.line() == 1)
-        check(pos.record() == 0)
+        check(pos.byte() == 0uL)
+        check(pos.line() == 1uL)
+        check(pos.record() == 0uL)
         val pos1 = rdr.next()!!.unwrap().position()!!.clone()
-        check(pos1.byte() == 6)
-        check(pos1.line() == 2)
-        check(pos1.record() == 1)
+        check(pos1.byte() == 6uL)
+        check(pos1.line() == 2uL)
+        check(pos1.record() == 1uL)
     }
 
     // Test that position info is reported correctly with headers.
@@ -411,9 +415,9 @@ public class ReaderInlineTests {
     public fun positionsHeaders() {
         val rdr = ReaderBuilder.new().hasHeaders(true).fromReader(("a,b,c\nx,y,z").encodeToByteArray().map { it.toUByte() }).intoRecords()
         val pos = rdr.next()!!.unwrap().position()!!.clone()
-        check(pos.byte() == 6)
-        check(pos.line() == 2)
-        check(pos.record() == 1)
+        check(pos.byte() == 6uL)
+        check(pos.line() == 2uL)
+        check(pos.record() == 1uL)
     }
 
     // Test that reading headers on empty data yields an empty record.

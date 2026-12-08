@@ -10,9 +10,20 @@ import io.github.kotlinmania.csv.error.IntoInnerError
 import io.github.kotlinmania.csv.error.Result
 import io.github.kotlinmania.csv.serializer.serialize
 import io.github.kotlinmania.csv.serializer.serializeHeader
+import io.github.kotlinmania.csvcore.WriteResult
+import io.github.kotlinmania.csvcore.quote
+import io.github.kotlinmania.rustlang.alloc.alloc.Global
+import io.github.kotlinmania.rustlang.alloc.io.error.new
+import io.github.kotlinmania.rustlang.alloc.vec.Vec
+import io.github.kotlinmania.rustlang.core.mem.get
 import io.github.kotlinmania.rustlang.core.num.saturatingSub
 import io.github.kotlinmania.rustlang.core.slice.len
 import io.github.kotlinmania.rustlang.core.str.len
+import io.github.kotlinmania.rustlang.std.fs.File
+import io.github.kotlinmania.rustlang.std.path.Path
+import io.github.kotlinmania.serdecore.Serialize
+import io.github.kotlinmania.csvcore.Writer as CoreWriter
+import io.github.kotlinmania.csvcore.WriterBuilder as CoreWriterBuilder
 import io.github.kotlinmania.rustlang.core.result.Result as RustResult
 
 /**
@@ -25,8 +36,8 @@ import io.github.kotlinmania.rustlang.core.result.Result as RustResult
 public open class WriterBuilder(
     public var builder: CoreWriterBuilder,
     public var capacity: Int,
-    public var flexible: Boolean,
-    public var hasHeaders: Boolean,
+    internal var flexible: Boolean,
+    internal var hasHeaders: Boolean,
 ) {
     /**
      * Build a CSV writer from this configuration that writes data to the
@@ -40,18 +51,20 @@ public open class WriterBuilder(
      * ```kotlin
      * import csv.WriterBuilder
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
-     * fun example(): Result<Unit> {
-     *     var wtr = WriterBuilder.new().fromPath("foo.csv").getOrElse { return Result.failure(it) }
-     *     wtr.writeRecord(listOf("a", "b", "c")).getOrElse { return Result.failure(it) }
-     *     wtr.writeRecord(listOf("x", "y", "z")).getOrElse { return Result.failure(it) }
-     *     wtr.flush().getOrElse { return Result.failure(it) }
-     *     return Result.success(Unit)
+     * fun example(): Result<Unit, Error> {
+     *     var wtr = when (val tryResult = WriterBuilder.new().fromPath("foo.csv")) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     when (val tryResult = wtr.writeRecord(listOf("a", "b", "c"))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     when (val tryResult = wtr.writeRecord(listOf("x", "y", "z"))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     when (val tryResult = wtr.flush()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     return Result.Ok<Unit, Error>(Unit)
      * }
+     * return Result.Ok(Unit)
      * ```
      */
     public open fun fromPath(path: Path): Result<Writer<File>> {
-        return RustResult.Ok(Writer.new(this, when (val tryResult = File.create(path)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err(tryResult.errValue()) }))
+        return RustResult.Ok(Writer.new(this, when (val tryResult = File.create(path)) { is RustResult.Ok -> tryResult.okValue(); is RustResult.Err -> return RustResult.Err(tryResult.errValue()) }))
     }
 
     /**
@@ -64,19 +77,22 @@ public open class WriterBuilder(
      *
      * ```kotlin
      * import csv.WriterBuilder
+     * import io.github.kotlinmania.rustlang.alloc.string.fromUtf8String
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
-     * fun example(): Result<Unit> {
-     *     var wtr = WriterBuilder.new().fromWriter(mutableListOf())
-     *     wtr.writeRecord(listOf("a", "b", "c")).getOrElse { return Result.failure(it) }
-     *     wtr.writeRecord(listOf("x", "y", "z")).getOrElse { return Result.failure(it) }
-     *     val data = String.fromUtf8(wtr.intoInner().getOrElse { return Result.failure(it) }).getOrElse { return Result.failure(it) }
+     * fun example(): Result<Unit, Error> {
+     *     var wtr = WriterBuilder.new().fromWriter(Vec.new())
+     *     when (val tryResult = wtr.writeRecord(listOf("a", "b", "c"))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     when (val tryResult = wtr.writeRecord(listOf("x", "y", "z"))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     val data = when (val tryResult = fromUtf8String(when (val tryResult = wtr.intoInner()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) })) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
      *     check(data == "a,b,c\nx,y,z\n")
-     *     return Result.success(Unit)
+     *     return Result.Ok<Unit, Error>(Unit)
      * }
+     * return Result.Ok(Unit)
      * ```
      */
-    public open fun <W : Write<W>> fromWriter(wtr: W): Writer<W> = Writer.new(this, wtr)
+    public open fun <W : io.github.kotlinmania.rustlang.core.io.write.Write<W>> fromWriter(wtr: W): Writer<W> = Writer.new(this, wtr)
 
     /**
      * The field delimiter to use when writing CSV.
@@ -87,16 +103,19 @@ public open class WriterBuilder(
      *
      * ```kotlin
      * import csv.WriterBuilder
+     * import io.github.kotlinmania.rustlang.alloc.string.fromUtf8String
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
-     * fun example(): Result<Unit> {
-     *     var wtr = WriterBuilder.new().delimiter(59u.toUByte()).fromWriter(mutableListOf())
-     *     wtr.writeRecord(listOf("a", "b", "c")).getOrElse { return Result.failure(it) }
-     *     wtr.writeRecord(listOf("x", "y", "z")).getOrElse { return Result.failure(it) }
-     *     val data = String.fromUtf8(wtr.intoInner().getOrElse { return Result.failure(it) }).getOrElse { return Result.failure(it) }
+     * fun example(): Result<Unit, Error> {
+     *     var wtr = WriterBuilder.new().delimiter(59u.toUByte()).fromWriter(Vec.new())
+     *     when (val tryResult = wtr.writeRecord(listOf("a", "b", "c"))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     when (val tryResult = wtr.writeRecord(listOf("x", "y", "z"))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     val data = when (val tryResult = fromUtf8String(when (val tryResult = wtr.intoInner()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) })) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
      *     check(data == "a;b;c\nx;y;z\n")
-     *     return Result.success(Unit)
+     *     return Result.Ok<Unit, Error>(Unit)
      * }
+     * return Result.Ok(Unit)
      * ```
      */
     public open fun delimiter(delimiter: UByte): WriterBuilder {
@@ -125,7 +144,9 @@ public open class WriterBuilder(
      *
      * ```kotlin
      * import csv.WriterBuilder
+     * import io.github.kotlinmania.rustlang.alloc.string.fromUtf8String
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
      * open class Row(
      *     public var city: String,
@@ -135,14 +156,15 @@ public open class WriterBuilder(
      *     @serde(rename = "popcount")
      *     public var population: ULong,
      * )
-     * fun example(): Result<Unit> {
-     *     var wtr = WriterBuilder.new().fromWriter(mutableListOf())
-     *     wtr.serialize(Row(city = "Boston", country = "United States", population = 4628910uL)).getOrElse { return Result.failure(it) }
-     *     wtr.serialize(Row(city = "Concord", country = "United States", population = 42695uL)).getOrElse { return Result.failure(it) }
-     *     val data = String.fromUtf8(wtr.intoInner().getOrElse { return Result.failure(it) }).getOrElse { return Result.failure(it) }
+     * fun example(): Result<Unit, Error> {
+     *     var wtr = WriterBuilder.new().fromWriter(Vec.new())
+     *     when (val tryResult = wtr.serialize(Row(city = "Boston", country = "United States", population = 4628910uL))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     when (val tryResult = wtr.serialize(Row(city = "Concord", country = "United States", population = 42695uL))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     val data = when (val tryResult = fromUtf8String(when (val tryResult = wtr.intoInner()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) })) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
      *     check(data == "city,country,popcount\nBoston,United States,4628910\nConcord,United States,42695\n")
-     *     return Result.success(Unit)
+     *     return Result.Ok<Unit, Error>(Unit)
      * }
+     * return Result.Ok(Unit)
      * ```
      *
      * # Example: without headers
@@ -154,16 +176,19 @@ public open class WriterBuilder(
      *
      * ```kotlin
      * import csv.WriterBuilder
+     * import io.github.kotlinmania.rustlang.alloc.string.fromUtf8String
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
-     * fun example(): Result<Unit> {
-     *     var wtr = WriterBuilder.new().fromWriter(mutableListOf())
-     *     wtr.serialize(Triple("Boston", "United States", 4628910)).getOrElse { return Result.failure(it) }
-     *     wtr.serialize(Triple("Concord", "United States", 42695)).getOrElse { return Result.failure(it) }
-     *     val data = String.fromUtf8(wtr.intoInner().getOrElse { return Result.failure(it) }).getOrElse { return Result.failure(it) }
+     * fun example(): Result<Unit, Error> {
+     *     var wtr = WriterBuilder.new().fromWriter(Vec.new())
+     *     when (val tryResult = wtr.serialize(Triple("Boston", "United States", 4628910))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     when (val tryResult = wtr.serialize(Triple("Concord", "United States", 42695))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     val data = when (val tryResult = fromUtf8String(when (val tryResult = wtr.intoInner()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) })) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
      *     check(data == "Boston,United States,4628910\nConcord,United States,42695\n")
-     *     return Result.success(Unit)
+     *     return Result.Ok<Unit, Error>(Unit)
      * }
+     * return Result.Ok(Unit)
      * ```
      */
     public open fun hasHeaders(yes: Boolean): WriterBuilder {
@@ -184,27 +209,32 @@ public open class WriterBuilder(
      *
      * ```kotlin
      * import csv.WriterBuilder
+     * import io.github.kotlinmania.rustlang.alloc.string.fromUtf8String
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
-     * fun example(): Result<Unit> {
-     *     var wtr = WriterBuilder.new().flexible(true).fromWriter(mutableListOf())
-     *     wtr.writeRecord(listOf("a", "b")).getOrElse { return Result.failure(it) }
-     *     wtr.writeRecord(listOf("x", "y", "z")).getOrElse { return Result.failure(it) }
-     *     val data = String.fromUtf8(wtr.intoInner().getOrElse { return Result.failure(it) }).getOrElse { return Result.failure(it) }
+     * fun example(): Result<Unit, Error> {
+     *     var wtr = WriterBuilder.new().flexible(true).fromWriter(Vec.new())
+     *     when (val tryResult = wtr.writeRecord(listOf("a", "b"))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     when (val tryResult = wtr.writeRecord(listOf("x", "y", "z"))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     val data = when (val tryResult = fromUtf8String(when (val tryResult = wtr.intoInner()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) })) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
      *     check(data == "a,b\nx,y,z\n")
-     *     return Result.success(Unit)
+     *     return Result.Ok<Unit, Error>(Unit)
      * }
+     * return Result.Ok(Unit)
      * ```
      *
      * # Example: error when `flexible` is disabled
      *
      * ```kotlin
+     * import csv.ErrorKind
      * import csv.WriterBuilder
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
-     * fun example(): Result<Unit> {
-     *     var wtr = WriterBuilder.new().flexible(false).fromWriter(mutableListOf())
-     *     wtr.writeRecord(listOf("a", "b")).getOrElse { return Result.failure(it) }
+     * fun example(): Result<Unit, Error> {
+     *     var wtr = WriterBuilder.new().flexible(false).fromWriter(Vec.new())
+     *     when (val tryResult = wtr.writeRecord(listOf("a", "b"))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
      *     val err = wtr.writeRecord(listOf("x", "y", "z")).unwrapErr()
      *     when (val matchVal = err.kind()) {
      *         is ErrorKind.UnequalLengths -> {
@@ -218,8 +248,9 @@ public open class WriterBuilder(
      *             error("expected UnequalLengths but got $wrong")
      *         }
      *     }
-     *     return Result.success(Unit)
+     *     return Result.Ok<Unit, Error>(Unit)
      * }
+     * return Result.Ok(Unit)
      * ```
      */
     public open fun flexible(yes: Boolean): WriterBuilder {
@@ -242,16 +273,19 @@ public open class WriterBuilder(
      * ```kotlin
      * import csv.Terminator
      * import csv.WriterBuilder
+     * import io.github.kotlinmania.rustlang.alloc.string.fromUtf8String
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
-     * fun example(): Result<Unit> {
-     *     var wtr = WriterBuilder.new().terminator(Terminator.CRLF).fromWriter(mutableListOf())
-     *     wtr.writeRecord(listOf("a", "b", "c")).getOrElse { return Result.failure(it) }
-     *     wtr.writeRecord(listOf("x", "y", "z")).getOrElse { return Result.failure(it) }
-     *     val data = String.fromUtf8(wtr.intoInner().getOrElse { return Result.failure(it) }).getOrElse { return Result.failure(it) }
+     * fun example(): Result<Unit, Error> {
+     *     var wtr = WriterBuilder.new().terminator(Terminator.CRLF).fromWriter(Vec.new())
+     *     when (val tryResult = wtr.writeRecord(listOf("a", "b", "c"))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     when (val tryResult = wtr.writeRecord(listOf("x", "y", "z"))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     val data = when (val tryResult = fromUtf8String(when (val tryResult = wtr.intoInner()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) })) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
      *     check(data == "a,b,c\r\nx,y,z\r\n")
-     *     return Result.success(Unit)
+     *     return Result.Ok<Unit, Error>(Unit)
      * }
+     * return Result.Ok(Unit)
      * ```
      */
     public open fun terminator(term: Terminator): WriterBuilder {
@@ -275,16 +309,19 @@ public open class WriterBuilder(
      * ```kotlin
      * import csv.QuoteStyle
      * import csv.WriterBuilder
+     * import io.github.kotlinmania.rustlang.alloc.string.fromUtf8String
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
-     * fun example(): Result<Unit> {
-     *     var wtr = WriterBuilder.new().quoteStyle(QuoteStyle.NonNumeric).fromWriter(mutableListOf())
-     *     wtr.writeRecord(listOf("a", "5", "c")).getOrElse { return Result.failure(it) }
-     *     wtr.writeRecord(listOf("3.14", "y", "z")).getOrElse { return Result.failure(it) }
-     *     val data = String.fromUtf8(wtr.intoInner().getOrElse { return Result.failure(it) }).getOrElse { return Result.failure(it) }
+     * fun example(): Result<Unit, Error> {
+     *     var wtr = WriterBuilder.new().quoteStyle(QuoteStyle.NonNumeric).fromWriter(Vec.new())
+     *     when (val tryResult = wtr.writeRecord(listOf("a", "5", "c"))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     when (val tryResult = wtr.writeRecord(listOf("3.14", "y", "z"))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     val data = when (val tryResult = fromUtf8String(when (val tryResult = wtr.intoInner()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) })) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
      *     check(data == "\"a\",5,\"c\"\n3.14,\"y\",\"z\"\n")
-     *     return Result.success(Unit)
+     *     return Result.Ok<Unit, Error>(Unit)
      * }
+     * return Result.Ok(Unit)
      * ```
      *
      * # Example: never quote
@@ -295,16 +332,19 @@ public open class WriterBuilder(
      * ```kotlin
      * import csv.QuoteStyle
      * import csv.WriterBuilder
+     * import io.github.kotlinmania.rustlang.alloc.string.fromUtf8String
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
-     * fun example(): Result<Unit> {
-     *     var wtr = WriterBuilder.new().quoteStyle(QuoteStyle.Never).fromWriter(mutableListOf())
-     *     wtr.writeRecord(listOf("a", "foo\nbar", "c")).getOrElse { return Result.failure(it) }
-     *     wtr.writeRecord(listOf("g\"h\"i", "y", "z")).getOrElse { return Result.failure(it) }
-     *     val data = String.fromUtf8(wtr.intoInner().getOrElse { return Result.failure(it) }).getOrElse { return Result.failure(it) }
+     * fun example(): Result<Unit, Error> {
+     *     var wtr = WriterBuilder.new().quoteStyle(QuoteStyle.Never).fromWriter(Vec.new())
+     *     when (val tryResult = wtr.writeRecord(listOf("a", "foo\nbar", "c"))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     when (val tryResult = wtr.writeRecord(listOf("g\"h\"i", "y", "z"))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     val data = when (val tryResult = fromUtf8String(when (val tryResult = wtr.intoInner()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) })) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
      *     check(data == "a,foo\nbar,c\ng\"h\"i,y,z\n")
-     *     return Result.success(Unit)
+     *     return Result.Ok<Unit, Error>(Unit)
      * }
+     * return Result.Ok(Unit)
      * ```
      */
     public open fun quoteStyle(style: QuoteStyle): WriterBuilder {
@@ -321,16 +361,19 @@ public open class WriterBuilder(
      *
      * ```kotlin
      * import csv.WriterBuilder
+     * import io.github.kotlinmania.rustlang.alloc.string.fromUtf8String
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
-     * fun example(): Result<Unit> {
-     *     var wtr = WriterBuilder.new().quote(39u.toUByte()).fromWriter(mutableListOf())
-     *     wtr.writeRecord(listOf("a", "foo\nbar", "c")).getOrElse { return Result.failure(it) }
-     *     wtr.writeRecord(listOf("g'h'i", "y\"y\"y", "z")).getOrElse { return Result.failure(it) }
-     *     val data = String.fromUtf8(wtr.intoInner().getOrElse { return Result.failure(it) }).getOrElse { return Result.failure(it) }
+     * fun example(): Result<Unit, Error> {
+     *     var wtr = WriterBuilder.new().quote(39u.toUByte()).fromWriter(Vec.new())
+     *     when (val tryResult = wtr.writeRecord(listOf("a", "foo\nbar", "c"))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     when (val tryResult = wtr.writeRecord(listOf("g'h'i", "y\"y\"y", "z"))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     val data = when (val tryResult = fromUtf8String(when (val tryResult = wtr.intoInner()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) })) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
      *     check(data == "a,foo\nbar',c\n'g''h''i',y\"y\"y,z\n")
-     *     return Result.success(Unit)
+     *     return Result.Ok<Unit, Error>(Unit)
      * }
+     * return Result.Ok(Unit)
      * ```
      */
     public open fun quote(quote: UByte): WriterBuilder {
@@ -348,16 +391,19 @@ public open class WriterBuilder(
      *
      * ```kotlin
      * import csv.WriterBuilder
+     * import io.github.kotlinmania.rustlang.alloc.string.fromUtf8String
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
-     * fun example(): Result<Unit> {
-     *     var wtr = WriterBuilder.new().doubleQuote(false).fromWriter(mutableListOf())
-     *     wtr.writeRecord(listOf("a", "foo\"bar", "c")).getOrElse { return Result.failure(it) }
-     *     wtr.writeRecord(listOf("x", "y", "z")).getOrElse { return Result.failure(it) }
-     *     val data = String.fromUtf8(wtr.intoInner().getOrElse { return Result.failure(it) }).getOrElse { return Result.failure(it) }
+     * fun example(): Result<Unit, Error> {
+     *     var wtr = WriterBuilder.new().doubleQuote(false).fromWriter(Vec.new())
+     *     when (val tryResult = wtr.writeRecord(listOf("a", "foo\"bar", "c"))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     when (val tryResult = wtr.writeRecord(listOf("x", "y", "z"))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     val data = when (val tryResult = fromUtf8String(when (val tryResult = wtr.intoInner()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) })) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
      *     check(data == "a,\"foo\\\"bar\",c\nx,y,z\n")
-     *     return Result.success(Unit)
+     *     return Result.Ok<Unit, Error>(Unit)
      * }
+     * return Result.Ok(Unit)
      * ```
      */
     public open fun doubleQuote(yes: Boolean): WriterBuilder {
@@ -378,16 +424,19 @@ public open class WriterBuilder(
      *
      * ```kotlin
      * import csv.WriterBuilder
+     * import io.github.kotlinmania.rustlang.alloc.string.fromUtf8String
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
-     * fun example(): Result<Unit> {
-     *     var wtr = WriterBuilder.new().doubleQuote(false).escape(36u.toUByte()).fromWriter(mutableListOf())
-     *     wtr.writeRecord(listOf("a", "foo\"bar", "c")).getOrElse { return Result.failure(it) }
-     *     wtr.writeRecord(listOf("x", "y", "z")).getOrElse { return Result.failure(it) }
-     *     val data = String.fromUtf8(wtr.intoInner().getOrElse { return Result.failure(it) }).getOrElse { return Result.failure(it) }
+     * fun example(): Result<Unit, Error> {
+     *     var wtr = WriterBuilder.new().doubleQuote(false).escape(36u.toUByte()).fromWriter(Vec.new())
+     *     when (val tryResult = wtr.writeRecord(listOf("a", "foo\"bar", "c"))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     when (val tryResult = wtr.writeRecord(listOf("x", "y", "z"))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     val data = when (val tryResult = fromUtf8String(when (val tryResult = wtr.intoInner()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) })) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
      *     check(data == "a,\"foo\$\"bar\",c\nx,y,z\n")
-     *     return Result.success(Unit)
+     *     return Result.Ok<Unit, Error>(Unit)
      * }
+     * return Result.Ok(Unit)
      * ```
      */
     public open fun escape(escape: UByte): WriterBuilder {
@@ -407,14 +456,16 @@ public open class WriterBuilder(
      *
      * ```kotlin
      * import csv.WriterBuilder
+     * import io.github.kotlinmania.rustlang.alloc.string.fromUtf8String
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
-     * fun example(): Result<Unit> {
-     *     var wtr = WriterBuilder.new().comment(35u.toUByte()).fromWriter(mutableListOf())
+     * fun example(): Result<Unit, Error> {
+     *     var wtr = WriterBuilder.new().comment(35u.toUByte()).fromWriter(Vec.new())
      *     wtr.writeRecord(listOf("# comment", "another")).unwrap()
      *     val buf = wtr.intoInner().unwrap()
-     *     check(String.fromUtf8(buf).unwrap() == "\"# comment\",another\n")
-     *     return Result.success(Unit)
+     *     check(fromUtf8String(buf).unwrap() == "\"# comment\",another\n")
+     *     return Result.Ok<Unit, Error>(Unit)
      * }
      * ```
      */
@@ -445,16 +496,19 @@ public open class WriterBuilder(
          *
          * ```kotlin
          * import csv.WriterBuilder
+         * import io.github.kotlinmania.rustlang.alloc.string.fromUtf8String
          * import io.github.kotlinmania.rustlang.core.error.Error
+         * import io.github.kotlinmania.rustlang.core.result.Result
          *
-         * fun example(): Result<Unit> {
-         *     var wtr = WriterBuilder.new().fromWriter(mutableListOf())
-         *     wtr.writeRecord(listOf("a", "b", "c")).getOrElse { return Result.failure(it) }
-         *     wtr.writeRecord(listOf("x", "y", "z")).getOrElse { return Result.failure(it) }
-         *     val data = String.fromUtf8(wtr.intoInner().getOrElse { return Result.failure(it) }).getOrElse { return Result.failure(it) }
+         * fun example(): Result<Unit, Error> {
+         *     var wtr = WriterBuilder.new().fromWriter(Vec.new())
+         *     when (val tryResult = wtr.writeRecord(listOf("a", "b", "c"))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+         *     when (val tryResult = wtr.writeRecord(listOf("x", "y", "z"))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+         *     val data = when (val tryResult = fromUtf8String(when (val tryResult = wtr.intoInner()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) })) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
          *     check(data == "a,b,c\nx,y,z\n")
-         *     return Result.success(Unit)
+         *     return Result.Ok<Unit, Error>(Unit)
          * }
+         * return Result.Ok(Unit)
          * ```
          */
         public fun new(): WriterBuilder = WriterBuilder.default()
@@ -489,7 +543,7 @@ public open class WriterBuilder(
  * `terminator` method on `WriterBuilder` to set the terminator to `\r\n` if
  * it's desired.
  */
-public open class Writer<W : Write<W>>(
+public open class Writer<W : io.github.kotlinmania.rustlang.core.io.write.Write<W>>(
     public var core: CoreWriter,
     public var wtr: W?,
     public var buf: Buffer,
@@ -518,7 +572,9 @@ public open class Writer<W : Write<W>>(
      *
      * ```kotlin
      * import csv.Writer
+     * import io.github.kotlinmania.rustlang.alloc.string.fromUtf8String
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
      * open class Row(
      *     public var city: String,
@@ -528,21 +584,22 @@ public open class Writer<W : Write<W>>(
      *     @serde(rename = "popcount")
      *     public var population: ULong,
      * )
-     * fun example(): Result<Unit> {
-     *     var wtr = Writer.fromWriter(mutableListOf())
-     *     wtr.serialize(Row(city = "Boston", country = "United States", population = 4628910uL)).getOrElse { return Result.failure(it) }
-     *     wtr.serialize(Row(city = "Concord", country = "United States", population = 42695uL)).getOrElse { return Result.failure(it) }
-     *     val data = String.fromUtf8(wtr.intoInner().getOrElse { return Result.failure(it) }).getOrElse { return Result.failure(it) }
+     * fun example(): Result<Unit, Error> {
+     *     var wtr = Writer.fromWriter(Vec.new())
+     *     when (val tryResult = wtr.serialize(Row(city = "Boston", country = "United States", population = 4628910uL))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     when (val tryResult = wtr.serialize(Row(city = "Concord", country = "United States", population = 42695uL))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     val data = when (val tryResult = fromUtf8String(when (val tryResult = wtr.intoInner()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) })) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
      *     check(data == "city,country,popcount\nBoston,United States,4628910\nConcord,United States,42695\n")
-     *     return Result.success(Unit)
+     *     return Result.Ok<Unit, Error>(Unit)
      * }
+     * return Result.Ok(Unit)
      * ```
      *
      * # Rules
      *
      * The behavior of `serialize` is fairly simple:
      *
-     * 1. Nested containers (tuples, `List`s, structs, etc.) are always
+     * 1. Nested containers (tuples, `Vec`s, structs, etc.) are always
      *    flattened (depth-first order).
      *
      * 2. If `hasHeaders` is `true` and the type contains field names, then
@@ -583,21 +640,25 @@ public open class Writer<W : Write<W>>(
      *
      * ```kotlin
      * import csv.Writer
+     * import io.github.kotlinmania.rustlang.alloc.string.RustAllocString
+     * import io.github.kotlinmania.rustlang.alloc.string.fromUtf8String
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
      * sealed class Value {
      *     public data class Integer(public var value: Long) : Value()
      *     public data class Float(public var value: Double) : Value()
      * }
-     * open class Row(public var label: String, public var value: Value)
-     * fun example(): Result<Unit> {
-     *     var wtr = Writer.fromWriter(mutableListOf())
-     *     wtr.serialize(Row(label = "foo".toString(), value = Value.Integer(3))).getOrElse { return Result.failure(it) }
-     *     wtr.serialize(Row(label = "bar".toString(), value = Value.Float(3.14))).getOrElse { return Result.failure(it) }
-     *     val data = String.fromUtf8(wtr.intoInner().getOrElse { return Result.failure(it) }).getOrElse { return Result.failure(it) }
+     * open class Row(public var label: RustAllocString, public var value: Value)
+     * fun example(): Result<Unit, Error> {
+     *     var wtr = Writer.fromWriter(Vec.new())
+     *     when (val tryResult = wtr.serialize(Row(label = RustAllocString.from("foo"), value = Value.Integer(3L)))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     when (val tryResult = wtr.serialize(Row(label = RustAllocString.from("bar"), value = Value.Float(3.14)))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     val data = when (val tryResult = fromUtf8String(when (val tryResult = wtr.intoInner()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) })) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
      *     check(data == "label,value\nfoo,3\nbar,3.14\n")
-     *     return Result.success(Unit)
+     *     return Result.Ok<Unit, Error>(Unit)
      * }
+     * return Result.Ok(Unit)
      * ```
      *
      * ## Non-Struct Containers
@@ -607,7 +668,7 @@ public open class Writer<W : Write<W>>(
      *
      * | Name | Example Type | Example Value | Output |
      * | ---- | ---- | ---- | ---- |
-     * | sequence | `List<UByte>` | `listOf(1, 2, 3)` | `1, 2, 3` |
+     * | sequence | `Vec<UByte>` | `listOf(1, 2, 3)` | `1, 2, 3` |
      * | tuple | `(UByte, Boolean)` | `(5, true)` | `5, true` |
      * | tuple struct | `Foo(UByte, Boolean)` | `Foo(5, true)` | `5, true` |
      * | tuple enum variant | `sealed class E ( A(UByte, Boolean) )` | `E.A(5, true)` | *error* |
@@ -628,16 +689,20 @@ public open class Writer<W : Write<W>>(
      *
      * ```kotlin
      * import csv.WriterBuilder
+     * import io.github.kotlinmania.rustlang.alloc.string.RustAllocString
+     * import io.github.kotlinmania.rustlang.alloc.string.fromUtf8String
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
-     * open class Row(public var label: String, public var values: List<Double>)
-     * fun example(): Result<Unit> {
-     *     var wtr = WriterBuilder.new().hasHeaders(false).fromWriter(mutableListOf())
-     *     wtr.serialize(Row(label = "foo".toString(), values = mutableListOf(1.1234, 2.5678, 3.14))).getOrElse { return Result.failure(it) }
-     *     val data = String.fromUtf8(wtr.intoInner().getOrElse { return Result.failure(it) }).getOrElse { return Result.failure(it) }
+     * open class Row(public var label: RustAllocString, public var values: Vec<Double, Global>)
+     * fun example(): Result<Unit, Error> {
+     *     var wtr = WriterBuilder.new().hasHeaders(false).fromWriter(Vec.new())
+     *     when (val tryResult = wtr.serialize(Row(label = RustAllocString.from("foo"), values = Vec.from(listOf(1.1234, 2.5678, 3.14))))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     val data = when (val tryResult = fromUtf8String(when (val tryResult = wtr.intoInner()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) })) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
      *     check(data == "foo,1.1234,2.5678,3.14\n")
-     *     return Result.success(Unit)
+     *     return Result.Ok<Unit, Error>(Unit)
      * }
+     * return Result.Ok(Unit)
      * ```
      *
      * However, if `hasHeaders` were enabled in the above example, then
@@ -662,17 +727,17 @@ public open class Writer<W : Write<W>>(
      */
     public open fun <S : Serialize> serialize(record: S): Result<Unit> {
         if (this.state.header == HeaderState.Write) {
-            val wroteHeader = when (val tryResult = serializeHeader(this, record)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err(tryResult.errValue()) }
+            val wroteHeader = when (val tryResult = serializeHeader(this, record)) { is RustResult.Ok -> tryResult.okValue(); is RustResult.Err -> return RustResult.Err<Unit, Error>(tryResult.errValue()) }
             if (wroteHeader) {
-                when (val tryResult = this.writeTerminator()) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err(tryResult.errValue()) }
+                when (val tryResult = this.writeTerminator()) { is RustResult.Ok -> tryResult.okValue(); is RustResult.Err -> return RustResult.Err<Unit, Error>(tryResult.errValue()) }
                 this.state.header = HeaderState.DidWrite
             } else {
                 this.state.header = HeaderState.DidNotWrite
             }
         }
-        when (val tryResult = serialize(this, record)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err(tryResult.errValue()) }
-        when (val tryResult = this.writeTerminator()) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err(tryResult.errValue()) }
-        return RustResult.Ok(Unit)
+        when (val tryResult = io.github.kotlinmania.csv.writer.serialize(this, record)) { is RustResult.Ok -> tryResult.okValue(); is RustResult.Err -> return RustResult.Err<Unit, Error>(tryResult.errValue()) }
+        when (val tryResult = this.writeTerminator()) { is RustResult.Ok -> tryResult.okValue(); is RustResult.Err -> return RustResult.Err<Unit, Error>(tryResult.errValue()) }
+        return RustResult.Ok<Unit, Error>(Unit)
     }
 
     /**
@@ -689,21 +754,24 @@ public open class Writer<W : Write<W>>(
      *
      * ```kotlin
      * import csv.Writer
+     * import io.github.kotlinmania.rustlang.alloc.string.fromUtf8String
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
-     * fun example(): Result<Unit> {
-     *     var wtr = Writer.fromWriter(mutableListOf())
-     *     wtr.writeRecord(listOf("a", "b", "c")).getOrElse { return Result.failure(it) }
-     *     wtr.writeRecord(listOf("x", "y", "z")).getOrElse { return Result.failure(it) }
-     *     val data = String.fromUtf8(wtr.intoInner().getOrElse { return Result.failure(it) }).getOrElse { return Result.failure(it) }
+     * fun example(): Result<Unit, Error> {
+     *     var wtr = Writer.fromWriter(Vec.new())
+     *     when (val tryResult = wtr.writeRecord(listOf("a", "b", "c"))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     when (val tryResult = wtr.writeRecord(listOf("x", "y", "z"))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     val data = when (val tryResult = fromUtf8String(when (val tryResult = wtr.intoInner()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) })) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
      *     check(data == "a,b,c\nx,y,z\n")
-     *     return Result.success(Unit)
+     *     return Result.Ok<Unit, Error>(Unit)
      * }
+     * return Result.Ok(Unit)
      * ```
      */
     public open fun <I> writeRecord(record: I): Result<Unit> where I : Iterable<List<UByte>> {
         for (field in record.iterator()) {
-            when (val tryResult = this.writeFieldImpl(field)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err(tryResult.errValue()) }
+            when (val tryResult = this.writeFieldImpl(field)) { is RustResult.Ok -> tryResult.okValue(); is RustResult.Err -> return RustResult.Err<Unit, Error>(tryResult.errValue()) }
         }
         return this.writeTerminator()
     }
@@ -727,16 +795,19 @@ public open class Writer<W : Write<W>>(
      * ```kotlin
      * import csv.ByteRecord
      * import csv.Writer
+     * import io.github.kotlinmania.rustlang.alloc.string.fromUtf8String
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
-     * fun example(): Result<Unit> {
-     *     var wtr = Writer.fromWriter(mutableListOf())
-     *     wtr.writeByteRecord(ByteRecord.from(listOf("a", "b", "c"))).getOrElse { return Result.failure(it) }
-     *     wtr.writeByteRecord(ByteRecord.from(listOf("x", "y", "z"))).getOrElse { return Result.failure(it) }
-     *     val data = String.fromUtf8(wtr.intoInner().getOrElse { return Result.failure(it) }).getOrElse { return Result.failure(it) }
+     * fun example(): Result<Unit, Error> {
+     *     var wtr = Writer.fromWriter(Vec.new())
+     *     when (val tryResult = wtr.writeByteRecord(ByteRecord.from(listOf("a", "b", "c")))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     when (val tryResult = wtr.writeByteRecord(ByteRecord.from(listOf("x", "y", "z")))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     val data = when (val tryResult = fromUtf8String(when (val tryResult = wtr.intoInner()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) })) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
      *     check(data == "a,b,c\nx,y,z\n")
-     *     return Result.success(Unit)
+     *     return Result.Ok<Unit, Error>(Unit)
      * }
+     * return Result.Ok(Unit)
      * ```
      */
     public open fun writeByteRecord(record: ByteRecord): Result<Unit> {
@@ -751,7 +822,7 @@ public open class Writer<W : Write<W>>(
         // The fast path occurs when we know our record will fit in whatever
         // space we have left in our buffer. We can actually quickly compute
         // the upper bound on the space required:
-        val upperBound = (2 * record.asSlice().len()) + (record.len().saturatingSub(1)) + (2 * record.len()) + 2
+        val upperBound = (2 * record.asSlice().size) + (record.len().saturatingSub(1)) + (2 * record.len()) + 2
         if (this.buf.writable().size < upperBound) {
             return this.writeRecord(record)
         }
@@ -768,7 +839,7 @@ public open class Writer<W : Write<W>>(
             } else {
                 this.buf.writable()[0] = this.core.getQuote()
                 this.buf.written(1)
-                val (res, nin, nout) = csvcore.quote(field, this.buf.writable(), this.core.getQuote(), this.core.getEscape(), this.core.getDoubleQuote())
+                val (res, nin, nout) = quote(field, this.buf.writable(), this.core.getQuote(), this.core.getEscape(), this.core.getDoubleQuote())
                 check(res == WriteResult.InputEmpty)
                 check(nin == field.len())
                 this.buf.written(nout)
@@ -794,22 +865,25 @@ public open class Writer<W : Write<W>>(
      *
      * ```kotlin
      * import csv.Writer
+     * import io.github.kotlinmania.rustlang.alloc.string.fromUtf8String
      * import io.github.kotlinmania.rustlang.core.error.Error
+     * import io.github.kotlinmania.rustlang.core.result.Result
      *
-     * fun example(): Result<Unit> {
-     *     var wtr = Writer.fromWriter(mutableListOf())
-     *     wtr.writeField("a").getOrElse { return Result.failure(it) }
-     *     wtr.writeField("b").getOrElse { return Result.failure(it) }
-     *     wtr.writeField("c").getOrElse { return Result.failure(it) }
-     *     wtr.writeRecord(null).getOrElse { return Result.failure(it) }
-     *     wtr.writeField("x").getOrElse { return Result.failure(it) }
-     *     wtr.writeField("y").getOrElse { return Result.failure(it) }
-     *     wtr.writeField("z").getOrElse { return Result.failure(it) }
-     *     wtr.writeRecord(null).getOrElse { return Result.failure(it) }
-     *     val data = String.fromUtf8(wtr.intoInner().getOrElse { return Result.failure(it) }).getOrElse { return Result.failure(it) }
+     * fun example(): Result<Unit, Error> {
+     *     var wtr = Writer.fromWriter(Vec.new())
+     *     when (val tryResult = wtr.writeField("a")) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     when (val tryResult = wtr.writeField("b")) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     when (val tryResult = wtr.writeField("c")) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     when (val tryResult = wtr.writeRecord(null)) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     when (val tryResult = wtr.writeField("x")) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     when (val tryResult = wtr.writeField("y")) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     when (val tryResult = wtr.writeField("z")) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     when (val tryResult = wtr.writeRecord(null)) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+     *     val data = when (val tryResult = fromUtf8String(when (val tryResult = wtr.intoInner()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) })) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
      *     check(data == "a,b,c\nx,y,z\n")
-     *     return Result.success(Unit)
+     *     return Result.Ok<Unit, Error>(Unit)
      * }
+     * return Result.Ok(Unit)
      * ```
      */
     public open fun writeField(field: List<UByte>): Result<Unit> = this.writeFieldImpl(field)
@@ -823,7 +897,7 @@ public open class Writer<W : Write<W>>(
     public open fun writeFieldImpl(field: List<UByte>): Result<Unit> {
         val field1 = field
         if (this.state.fieldsWritten > 0uL) {
-            when (val tryResult = this.writeDelimiter()) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err(tryResult.errValue()) }
+            when (val tryResult = this.writeDelimiter()) { is RustResult.Ok -> tryResult.okValue(); is RustResult.Err -> return RustResult.Err<Unit, Error>(tryResult.errValue()) }
         }
         var field2 = field1
         while (true) {
@@ -833,9 +907,9 @@ public open class Writer<W : Write<W>>(
             when (res) {
                 WriteResult.InputEmpty -> {
                     this.state.fieldsWritten += 1uL
-                    return RustResult.Ok(Unit)
+                    return RustResult.Ok<Unit, Error>(Unit)
                 }
-                WriteResult.OutputFull -> when (val tryResult = this.flushBuf()) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err(tryResult.errValue()) }
+                WriteResult.OutputFull -> when (val tryResult = this.flushBuf()) { is RustResult.Ok -> tryResult.okValue(); is RustResult.Err -> return RustResult.Err<Unit, Error>(Error.from(tryResult.errValue())) }
             }
         }
     }
@@ -848,23 +922,23 @@ public open class Writer<W : Write<W>>(
      *
      * Note that this also flushes the underlying writer.
      */
-    public open fun flush(): RustResult<Unit, Error> {
-        when (val tryResult = this.flushBuf()) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<Unit, Error>(tryResult.errValue()) }
-        when (val tryResult = this.wtr!!.flush()) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<Unit, Error>(tryResult.errValue()) }
-        return RustResult.Ok<Unit, Error>(Unit)
+    public open fun flush(): RustResult<Unit, io.github.kotlinmania.rustlang.core.io.error.Error> {
+        when (val tryResult = this.flushBuf()) { is RustResult.Ok -> tryResult.okValue(); is RustResult.Err -> return RustResult.Err<Unit, io.github.kotlinmania.rustlang.core.io.error.Error>(tryResult.errValue()) }
+        when (val tryResult = this.wtr!!.flush()) { is RustResult.Ok -> tryResult.okValue(); is RustResult.Err -> return RustResult.Err<Unit, io.github.kotlinmania.rustlang.core.io.error.Error>(tryResult.errValue()) }
+        return RustResult.Ok<Unit, io.github.kotlinmania.rustlang.core.io.error.Error>(Unit)
     }
 
     /**
      * Flush the contents of the internal buffer to the underlying writer,
      * without flushing the underlying writer.
      */
-    public open fun flushBuf(): RustResult<Unit, Error> {
+    public open fun flushBuf(): RustResult<Unit, io.github.kotlinmania.rustlang.core.io.error.Error> {
         this.state.panicked = true
         val result = this.wtr!!.writeAll(this.buf.readable())
         this.state.panicked = false
-        when (val tryResult = result) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<Unit, Error>(tryResult.errValue()) }
+        when (val tryResult = result) { is RustResult.Ok -> tryResult.okValue(); is RustResult.Err -> return RustResult.Err<Unit, io.github.kotlinmania.rustlang.core.io.error.Error>(tryResult.errValue()) }
         this.buf.clear()
-        return RustResult.Ok<Unit, Error>(Unit)
+        return RustResult.Ok<Unit, io.github.kotlinmania.rustlang.core.io.error.Error>(Unit)
     }
 
     /**
@@ -879,9 +953,9 @@ public open class Writer<W : Write<W>>(
     public open fun intoInner(): RustResult<W, IntoInnerError<Writer<W>>> =
         run {
             val matchVal = this.flush()
-            when (matchVal) { is RustResult.Ok<*, *> -> {
+            when (matchVal) { is RustResult.Ok -> {
                 RustResult.Ok<W, IntoInnerError<Writer<W>>>((this.wtr.also { this.wtr = null })!!)
-            }; is RustResult.Err<*, *> -> {
+            }; is RustResult.Err -> {
                 val err = matchVal.errValue()
                 RustResult.Err<W, IntoInnerError<Writer<W>>>(IntoInnerError.new(this, err))
             } }
@@ -896,7 +970,7 @@ public open class Writer<W : Write<W>>(
             this.buf.written(nout)
             when (res) {
                 WriteResult.InputEmpty -> { return RustResult.Ok<Unit, Error>(Unit) }
-                WriteResult.OutputFull -> when (val tryResult = this.flushBuf()) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<Unit, Error>(tryResult.errValue()) }
+                WriteResult.OutputFull -> when (val tryResult = this.flushBuf()) { is RustResult.Ok -> tryResult.okValue(); is RustResult.Err -> return RustResult.Err<Unit, Error>(Error.from(tryResult.errValue())) }
             }
         }
     }
@@ -905,7 +979,7 @@ public open class Writer<W : Write<W>>(
      * Write a CSV terminator.
      */
     public open fun writeTerminator(): Result<Unit> {
-        when (val tryResult = this.checkFieldCount()) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<Unit, Error>(tryResult.errValue()) }
+        when (val tryResult = this.checkFieldCount()) { is RustResult.Ok -> tryResult.okValue(); is RustResult.Err -> return RustResult.Err<Unit, Error>(tryResult.errValue()) }
         while (true) {
             val (res, nout) = this.core.terminator(this.buf.writable())
             this.buf.written(nout)
@@ -914,7 +988,7 @@ public open class Writer<W : Write<W>>(
                     this.state.fieldsWritten = 0uL
                     return RustResult.Ok<Unit, Error>(Unit)
                 }
-                WriteResult.OutputFull -> when (val tryResult = this.flushBuf()) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<Unit, Error>(tryResult.errValue()) }
+                WriteResult.OutputFull -> when (val tryResult = this.flushBuf()) { is RustResult.Ok -> tryResult.okValue(); is RustResult.Err -> return RustResult.Err<Unit, Error>(Error.from(tryResult.errValue())) }
             }
         }
     }
@@ -924,14 +998,14 @@ public open class Writer<W : Write<W>>(
      * buffer.
      */
     public open fun writeTerminatorIntoBuffer(): Result<Unit> {
-        when (val tryResult = this.checkFieldCount()) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<Unit, Error>(tryResult.errValue()) }
+        when (val tryResult = this.checkFieldCount()) { is RustResult.Ok -> tryResult.okValue(); is RustResult.Err -> return RustResult.Err<Unit, Error>(tryResult.errValue()) }
         when (val matchVal = this.core.getTerminator()) {
-            csvcore.Terminator.Crlf -> {
+            io.github.kotlinmania.csvcore.Terminator.Crlf -> {
                 this.buf.writable()[0] = 13u.toUByte()
                 this.buf.writable()[1] = 10u.toUByte()
                 this.buf.written(2)
             }
-            is csvcore.Terminator.Any -> {
+            is io.github.kotlinmania.csvcore.Terminator.Any -> {
                 val (b) = matchVal
                 this.buf.writable()[0] = b
                 this.buf.written(1)
@@ -962,14 +1036,14 @@ public open class Writer<W : Write<W>>(
     }
 
     public companion object {
-        public fun <W : Write<W>> new(builder: WriterBuilder, wtr: W): Writer<W> {
+        public fun <W : io.github.kotlinmania.rustlang.core.io.write.Write<W>> new(builder: WriterBuilder, wtr: W): Writer<W> {
             val headerState =
                 if (builder.hasHeaders) {
                     HeaderState.Write
                 } else {
                     HeaderState.None
                 }
-            return Writer(core = builder.builder.build(), wtr = wtr, buf = Buffer(buf = MutableList(builder.capacity) { 0u.toUByte() }, len = 0), state = WriterState(header = headerState, flexible = builder.flexible, firstFieldCount = null, fieldsWritten = 0uL, panicked = false))
+            return Writer(core = builder.builder.build(), wtr = wtr, buf = Buffer(buf = Vec.fromElem(0u.toUByte(), builder.capacity), len = 0), state = WriterState(header = headerState, flexible = builder.flexible, firstFieldCount = null, fieldsWritten = 0uL, panicked = false))
         }
 
         /**
@@ -983,19 +1057,22 @@ public open class Writer<W : Write<W>>(
          *
          * ```kotlin
          * import csv.Writer
+         * import io.github.kotlinmania.rustlang.alloc.string.fromUtf8String
          * import io.github.kotlinmania.rustlang.core.error.Error
+         * import io.github.kotlinmania.rustlang.core.result.Result
          *
-         * fun example(): Result<Unit> {
-         *     var wtr = Writer.fromWriter(mutableListOf())
-         *     wtr.writeRecord(listOf("a", "b", "c")).getOrElse { return Result.failure(it) }
-         *     wtr.writeRecord(listOf("x", "y", "z")).getOrElse { return Result.failure(it) }
-         *     val data = String.fromUtf8(wtr.intoInner().getOrElse { return Result.failure(it) }).getOrElse { return Result.failure(it) }
+         * fun example(): Result<Unit, Error> {
+         *     var wtr = Writer.fromWriter(Vec.new())
+         *     when (val tryResult = wtr.writeRecord(listOf("a", "b", "c"))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+         *     when (val tryResult = wtr.writeRecord(listOf("x", "y", "z"))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+         *     val data = when (val tryResult = fromUtf8String(when (val tryResult = wtr.intoInner()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) })) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
          *     check(data == "a,b,c\nx,y,z\n")
-         *     return Result.success(Unit)
+         *     return Result.Ok<Unit, Error>(Unit)
          * }
+         * return Result.Ok(Unit)
          * ```
          */
-        public fun <W : Write<W>> fromWriter(wtr: W): Writer<W> = WriterBuilder.new().fromWriter(wtr)
+        public fun <W : io.github.kotlinmania.rustlang.core.io.write.Write<W>> fromWriter(wtr: W): Writer<W> = WriterBuilder.new().fromWriter(wtr)
     }
 }
 
@@ -1083,29 +1160,32 @@ public sealed class HeaderState {
  * We need this because the `csvCore` APIs want to write into a `[UByte]`,
  * which is not available with the `std.io.BufWriter` API.
  */
-public open class Buffer(
-    /**
-     * The contents of the buffer.
-     */
-    public var buf: List<UByte>,
+public open class Buffer internal constructor(
+    bufCtorArg: Vec<UByte, Global>,
     /**
      * The number of bytes written to the buffer.
      */
     public var len: Int,
 ) {
     /**
+     * The contents of the buffer.
+     */
+    public var buf: Vec<UByte, Global> = bufCtorArg
+        internal set
+
+    /**
      * Returns a slice of the buffer's current contents.
      *
      * The slice returned may be empty.
      */
-    public open fun readable(): List<UByte> = ((this.buf).subList(0, this.len))
+    public open fun readable(): List<UByte> = ((this.buf).asSlice().subList(0, this.len))
 
     /**
      * Returns a mutable slice of the remaining space in this buffer.
      *
      * The slice returned may be empty.
      */
-    public open fun writable(): MutableList<UByte> = ((this.buf).subList(this.len, (this.buf).size))
+    public open fun writable(): MutableList<UByte> = this.buf.asSlice().subList(this.len, this.buf.len())
 
     /**
      * Indicates that `n` bytes have been written to this buffer.
@@ -1121,7 +1201,15 @@ public open class Buffer(
         this.len = 0
     }
 
-    public companion object
+    public companion object {
+        public operator fun invoke(
+            buf: Vec<UByte, Global>,
+            len: Int,
+        ): Buffer = Buffer(
+            bufCtorArg = buf,
+            len = len,
+        )
+    }
 }
 
 /**
@@ -1136,14 +1224,16 @@ public open class Buffer(
  * ```kotlin
  * import csv.Writer
  * import io.github.kotlinmania.rustlang.core.error.Error
+ * import io.github.kotlinmania.rustlang.core.result.Result
  *
- * fun example(): Result<Unit> {
- *     var wtr = Writer.fromPath("foo.csv").getOrElse { return Result.failure(it) }
- *     wtr.writeRecord(listOf("a", "b", "c")).getOrElse { return Result.failure(it) }
- *     wtr.writeRecord(listOf("x", "y", "z")).getOrElse { return Result.failure(it) }
- *     wtr.flush().getOrElse { return Result.failure(it) }
- *     return Result.success(Unit)
+ * fun example(): Result<Unit, Error> {
+ *     var wtr = when (val tryResult = Writer.fromPath("foo.csv")) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+ *     when (val tryResult = wtr.writeRecord(listOf("a", "b", "c"))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+ *     when (val tryResult = wtr.writeRecord(listOf("x", "y", "z"))) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+ *     when (val tryResult = wtr.flush()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+ *     return Result.Ok<Unit, Error>(Unit)
  * }
+ * return Result.Ok(Unit)
  * ```
  */
 public fun Writer.Companion.fromPath(path: Path): Result<Writer<File>> = WriterBuilder.new().fromPath(path)
